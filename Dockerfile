@@ -27,6 +27,10 @@ COPY --from=web-builder /src/web/dist ./cmd/server/web/dist
 
 RUN go mod tidy
 
+# 允许构建时覆盖；默认沿用原来的 10001
+ARG PUID=10001
+ARG PGID=10001
+
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 ARG APP_VERSION=dev
@@ -72,7 +76,6 @@ EXPOSE 8080 8443
 # /certs may be mounted read-only (:ro) with fullchain.pem & privkey.pem.
 # Ensure host cert files are readable by UID 10001 (e.g., mode 0644 or group 10001).
 # If /certs is empty or unmounted, wimotek-url automatically generates self-signed TLS certs in /data/certs.
-USER 10001:10001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget -qO- http://127.0.0.1:8080/health || exit 1

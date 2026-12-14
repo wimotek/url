@@ -35,6 +35,7 @@ import {
   type AntiBotChallengePayload,
   type AntiBotSolution,
 } from './components/AntiBotCaptcha';
+import { TurnstileWidget } from './components/TurnstileWidget';
 import { DomainsPanel, type ProductionDomain } from './components/DomainsPanel';
 import { UsersPanel, type ProductionTierPolicy, type ProductionUser } from './components/UsersPanel';
 import { ApiMcpPanel, type ProductionApiKey } from './components/ApiMcpPanel';
@@ -164,6 +165,8 @@ interface SettingsState {
   oauthRedirectUri: string;
   antiBotMode: 'builtin' | 'turnstile' | 'off';
   turnstileSiteKey: string;
+  turnstileSecretConfigured?: boolean;
+  turnstileSecretHint?: string;
   loginRateLimitMax: number;
   loginRateLimitWindowMin: number;
   redirectRateLimitPerMin: number;
@@ -458,6 +461,8 @@ export default function App() {
   const [codeHint, setCodeHint] = useState('');
   const [challenge, setChallenge] = useState<AntiBotChallengePayload | null>(null);
   const [captchaSolution, setCaptchaSolution] = useState<AntiBotSolution>(EMPTY_ANTIBOT_SOLUTION);
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const [honeypot, setHoneypot] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState('');
@@ -532,6 +537,8 @@ export default function App() {
   const [showClientSecret, setShowClientSecret] = useState(false);
   const [oauthWebhookSecret, setOauthWebhookSecret] = useState('');
   const [showWebhookSecret, setShowWebhookSecret] = useState(false);
+  const [turnstileSecretKey, setTurnstileSecretKey] = useState('');
+  const [showTurnstileSecret, setShowTurnstileSecret] = useState(false);
   const [smtpPassword, setSmtpPassword] = useState('');
   const [showSmtpPassword, setShowSmtpPassword] = useState(false);
   const [smtpTestEmail, setSmtpTestEmail] = useState('');
@@ -569,6 +576,8 @@ export default function App() {
         loginRateLimitMax: typeof d.loginRateLimitMax === 'number' ? d.loginRateLimitMax : 5,
       });
       setCaptchaSolution(EMPTY_ANTIBOT_SOLUTION);
+      setTurnstileToken('');
+      setTurnstileResetKey((v) => v + 1);
     } catch {
       // ignore timeout or transient network error
     } finally {
@@ -816,7 +825,8 @@ export default function App() {
 
   async function handleLocalLogin(e: FormEvent) {
     e.preventDefault();
-    if (status?.antibot_mode !== 'off') {
+    const activeAntiBotMode = challenge?.antiBotMode || status?.antibot_mode || 'builtin';
+    if (activeAntiBotMode === 'builtin') {
       if (!captchaSolution.powReady) {
         setLoginError('SHA-256 算力校验尚未完成，请稍候 1 秒后再试。');
         return;
@@ -827,6 +837,11 @@ export default function App() {
       }
       if (challenge?.requireSlider && !captchaSolution.sliderAligned) {
         setLoginError('请拖动滑块对齐至蓝色目标槽位。');
+        return;
+      }
+    } else if (activeAntiBotMode === 'turnstile') {
+      if (!turnstileToken) {
+        setLoginError('请先完成 Cloudflare Turnstile 人机验证。');
         return;
       }
     }
@@ -849,6 +864,7 @@ export default function App() {
           sliderPosition: captchaSolution.sliderPosition,
           sliderDurationMs: captchaSolution.sliderDurationMs,
           sliderTrail: captchaSolution.sliderTrail,
+          turnstileToken,
           website: honeypot,
           trustDeviceDays,
         }),
@@ -925,7 +941,8 @@ export default function App() {
       setLoginError('请输入发送到邮箱的 6 位验证码。');
       return;
     }
-    if (status?.antibot_mode !== 'off') {
+    const activeAntiBotMode = challenge?.antiBotMode || status?.antibot_mode || 'builtin';
+    if (activeAntiBotMode === 'builtin') {
       if (!captchaSolution.powReady) {
         setLoginError('SHA-256 算力校验尚未完成，请稍候 1 秒后再试。');
         return;
@@ -936,6 +953,11 @@ export default function App() {
       }
       if (challenge?.requireSlider && !captchaSolution.sliderAligned) {
         setLoginError('请拖动滑块对齐至蓝色目标槽位。');
+        return;
+      }
+    } else if (activeAntiBotMode === 'turnstile') {
+      if (!turnstileToken) {
+        setLoginError('请先完成 Cloudflare Turnstile 人机验证。');
         return;
       }
     }
@@ -956,6 +978,7 @@ export default function App() {
           sliderPosition: captchaSolution.sliderPosition,
           sliderDurationMs: captchaSolution.sliderDurationMs,
           sliderTrail: captchaSolution.sliderTrail,
+          turnstileToken,
           website: honeypot,
           trustDeviceDays,
         }),
@@ -1422,6 +1445,9 @@ export default function App() {
     if (smtpPassword.trim()) {
       payload.smtpPassword = smtpPassword.trim();
     }
+    if (turnstileSecretKey.trim()) {
+      payload.turnstileSecretKey = turnstileSecretKey.trim();
+    }
     const prevAdminPath = status?.admin_path || '';
     const res = await fetch('/api/settings', {
       method: 'PATCH',
@@ -1434,10 +1460,24 @@ export default function App() {
       setOauthClientSecret('');
       setOauthWebhookSecret('');
       setSmtpPassword('');
+      setTurnstileSecretKey('');
       const nextAdminPath = typeof b.adminPath === 'string' && b.adminPath ? b.adminPath : settings.adminPath;
-      if (nextAdminPath) {
-        setStatus((prev) => (prev ? { ...prev, admin_path: nextAdminPath } : prev));
-      }
+      const nextAntiBotMode =
+        b.antiBotMode === 'builtin' || b.antiBotMode === 'turnstile' || b.antiBotMode === 'off'
+          ? b.antiBotMode
+          : settings.antiBotMode;
+      const nextTurnstileSiteKey =
+        typeof b.turnstileSiteKey === 'string' ? b.turnstileSiteKey : settings.turnstileSiteKey;
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...(nextAdminPath ? { admin_path: nextAdminPath } : {}),
+              antibot_mode: nextAntiBotMode,
+              turnstile_site_key: nextTurnstileSiteKey,
+            }
+          : prev
+      );
       if (nextAdminPath && prevAdminPath && nextAdminPath !== prevAdminPath) {
         try {
           window.history.replaceState({}, '', nextAdminPath);
@@ -1881,24 +1921,40 @@ export default function App() {
             </select>
           </label>
 
-          {/* 4-Layer High-Strength Anti-AI CAPTCHA & Rate-Limit Protection */}
+          {/* Anti-Bot Verification (Built-in 4-Layer Anti-AI OR Cloudflare Turnstile) & Rate-Limit Protection */}
           <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 space-y-2.5">
             <div className="flex items-center justify-between text-xs">
               <span className="font-medium inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-200">
                 <ShieldCheck className="w-3.5 h-3.5 text-blue-600" />
-                高强度防AI四重验证
+                {(challenge?.antiBotMode || status.antibot_mode) === 'turnstile'
+                  ? 'Cloudflare Turnstile 人机验证'
+                  : (challenge?.antiBotMode || status.antibot_mode) === 'off'
+                  ? 'IP 滑动窗口防爆破保护'
+                  : '高强度防AI四重验证'}
               </span>
               <span className="font-mono text-[11px] text-slate-500">
                 剩余尝试 {challenge?.remainingAttempts ?? 5}/{challenge?.loginRateLimitMax ?? 5}
               </span>
             </div>
-            {status.antibot_mode !== 'off' && challenge && (
+            {(challenge?.antiBotMode || status.antibot_mode) === 'builtin' && challenge && (
               <AntiBotCaptcha
                 challenge={challenge}
                 solution={captchaSolution}
                 onChange={setCaptchaSolution}
                 onRefresh={loadChallenge}
               />
+            )}
+            {(challenge?.antiBotMode || status.antibot_mode) === 'turnstile' && (
+              <TurnstileWidget
+                siteKey={challenge?.turnstileSiteKey || status.turnstile_site_key || ''}
+                resetKey={turnstileResetKey}
+                onTokenChange={setTurnstileToken}
+              />
+            )}
+            {(challenge?.antiBotMode || status.antibot_mode) === 'off' && (
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                验证码挑战已关闭，IP 滑动窗口防爆破限流仍处于激活状态。
+              </p>
             )}
           </div>
 
@@ -2760,8 +2816,8 @@ export default function App() {
                 <span className="font-mono text-slate-500">已拦截异常请求: {settings.blockedRequestsCount}</span>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <label className="space-y-1">
+              <div className="space-y-4">
+                <label className="block space-y-1">
                   <span className="text-slate-600 dark:text-slate-400">防机器人校验模式</span>
                   <select
                     disabled={!isAdmin}
@@ -2770,22 +2826,72 @@ export default function App() {
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   >
                     <option value="builtin">内置防AI验证（矢量扭曲图形 + SHA-256 算力 + 失败触发滑块 + IP绑定）</option>
-                    <option value="turnstile">Cloudflare Turnstile</option>
+                    <option value="turnstile">Cloudflare Turnstile（需同时配置 Site Key 与 Secret Key）</option>
                     <option value="off">仅 IP 限流</option>
                   </select>
                 </label>
 
                 {settings.antiBotMode === 'turnstile' && (
-                  <label className="space-y-1">
-                    <span className="text-slate-600 dark:text-slate-400">Cloudflare Turnstile Site Key</span>
-                    <input
-                      disabled={!isAdmin}
-                      value={settings.turnstileSiteKey || ''}
-                      onChange={(e) => setSettings({ ...settings, turnstileSiteKey: e.target.value })}
-                      placeholder="0x4AAAAAAA..."
-                      className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
-                    />
-                  </label>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60">
+                    <label className="space-y-1">
+                      <span className="text-slate-600 dark:text-slate-400">
+                        Cloudflare Turnstile Site Key（前端组件用）
+                      </span>
+                      <input
+                        disabled={!isAdmin}
+                        value={settings.turnstileSiteKey || ''}
+                        onChange={(e) => setSettings({ ...settings, turnstileSiteKey: e.target.value })}
+                        placeholder="0x4AAAAAAA..."
+                        className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                      />
+                    </label>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-600 dark:text-slate-400">
+                          Cloudflare Turnstile Secret Key（服务端校验必填）
+                        </span>
+                        <span
+                          className={`font-mono text-[11px] ${
+                            settings.turnstileSecretConfigured
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                          }`}
+                        >
+                          {settings.turnstileSecretConfigured
+                            ? `已配置 ${settings.turnstileSecretHint || '••••'}`
+                            : '未配置'}
+                        </span>
+                      </div>
+                      <div className="relative">
+                        <input
+                          type={showTurnstileSecret ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          disabled={!isAdmin}
+                          value={turnstileSecretKey}
+                          onChange={(e) => setTurnstileSecretKey(e.target.value)}
+                          placeholder={
+                            settings.turnstileSecretConfigured
+                              ? `已保存 (${settings.turnstileSecretHint || '••••'})，留空保持不变`
+                              : '0x4AAAAAAA...（必填，或通过 TURNSTILE_SECRET_KEY 环境变量设置）'
+                          }
+                          className="w-full pl-3 pr-9 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowTurnstileSecret((v) => !v)}
+                          aria-label={showTurnstileSecret ? '隐藏 Secret Key' : '显示 Secret Key'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                        >
+                          {showTurnstileSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+                    <p className="md:col-span-2 text-[11px] text-slate-500 dark:text-slate-400">
+                      启用后，登录与注册页面将自动渲染 Cloudflare 官方 Turnstile 验证组件，后端收到令牌后会向{' '}
+                      <code className="font-mono">challenges.cloudflare.com/turnstile/v0/siteverify</code> 发起强校验。请确保已在 Cloudflare Turnstile 后台的 Hostname 白名单中加入当前域名。
+                    </p>
+                  </div>
                 )}
               </div>
 

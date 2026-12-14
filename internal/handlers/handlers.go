@@ -2963,6 +2963,8 @@ func NewRouter(d Deps) http.Handler {
 				"oauthRedirectUri":             cfg.EffectiveOAuthRedirectURI(),
 				"antiBotMode":                  cfg.AntiBot.Mode,
 				"turnstileSiteKey":             cfg.EffectiveTurnstileSiteKey(),
+				"turnstileSecretConfigured":    cfg.EffectiveTurnstileSecretKey() != "",
+				"turnstileSecretHint":          maskSecretHint(cfg.EffectiveTurnstileSecretKey()),
 				"loginRateLimitMax":            cfg.AntiBot.LoginMaxAttempts,
 				"loginRateLimitWindowMin":      cfg.AntiBot.LoginWindowMinutes,
 				"redirectRateLimitPerMin":      cfg.AntiBot.RedirectRatePerMin,
@@ -2996,6 +2998,7 @@ func NewRouter(d Deps) http.Handler {
 				OAuthRedirectURI        *string `json:"oauthRedirectUri"`
 				AntiBotMode             *string `json:"antiBotMode"`
 				TurnstileSiteKey        *string `json:"turnstileSiteKey"`
+				TurnstileSecretKey      *string `json:"turnstileSecretKey"`
 				LoginRateLimitMax       *int    `json:"loginRateLimitMax"`
 				LoginRateLimitWindowMin *int    `json:"loginRateLimitWindowMin"`
 				RedirectRateLimitPerMin *int    `json:"redirectRateLimitPerMin"`
@@ -3088,12 +3091,37 @@ func NewRouter(d Deps) http.Handler {
 			if req.OAuthRedirectURI != nil && isSafeHTTPURL(*req.OAuthRedirectURI) {
 				cfg.OAuth.RedirectURI = strings.TrimSpace(*req.OAuthRedirectURI)
 			}
+			nextAntiBotMode := cfg.AntiBot.Mode
+			if req.AntiBotMode != nil && (*req.AntiBotMode == "builtin" || *req.AntiBotMode == "turnstile" || *req.AntiBotMode == "off") {
+				nextAntiBotMode = *req.AntiBotMode
+			}
+			nextSiteKey := cfg.EffectiveTurnstileSiteKey()
+			if req.TurnstileSiteKey != nil {
+				nextSiteKey = strings.TrimSpace(*req.TurnstileSiteKey)
+			}
+			nextSecretKey := cfg.EffectiveTurnstileSecretKey()
+			if req.TurnstileSecretKey != nil && strings.TrimSpace(*req.TurnstileSecretKey) != "" {
+				nextSecretKey = strings.TrimSpace(*req.TurnstileSecretKey)
+			}
+			if nextAntiBotMode == "turnstile" {
+				if nextSiteKey == "" {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "启用 Cloudflare Turnstile 必须填写 Site Key。"})
+					return
+				}
+				if nextSecretKey == "" {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "启用 Cloudflare Turnstile 必须同时配置 Secret Key（可在当前页面填写，或配置环境变量 TURNSTILE_SECRET_KEY）。"})
+					return
+				}
+			}
 			if req.AntiBotMode != nil && (*req.AntiBotMode == "builtin" || *req.AntiBotMode == "turnstile" || *req.AntiBotMode == "off") {
 				cfg.AntiBot.Mode = *req.AntiBotMode
 				cfg.Turnstile.Enabled = *req.AntiBotMode == "turnstile"
 			}
 			if req.TurnstileSiteKey != nil {
 				cfg.Turnstile.SiteKey = strings.TrimSpace(*req.TurnstileSiteKey)
+			}
+			if req.TurnstileSecretKey != nil && strings.TrimSpace(*req.TurnstileSecretKey) != "" {
+				cfg.Turnstile.SecretKey = strings.TrimSpace(*req.TurnstileSecretKey)
 			}
 			if req.LoginRateLimitMax != nil && *req.LoginRateLimitMax >= 3 && *req.LoginRateLimitMax <= 50 {
 				cfg.AntiBot.LoginMaxAttempts = *req.LoginRateLimitMax
@@ -3132,7 +3160,12 @@ func NewRouter(d Deps) http.Handler {
 				log.Printf("Admin Portal Entry Path updated: %s -> %s (URL: %s%s)", prevAdminPath, cfg.AdminPath, strings.TrimRight(cfg.IssuerURL, "/"), cfg.AdminPath)
 			}
 			d.Audit.Record(u.Email, "update_settings", "/api/settings", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("Updated system/OAuth/Anti-Bot/HealthCheck/SMTP config (AdminPath=%s)", cfg.AdminPath))
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "adminPath": cfg.AdminPath})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":               true,
+				"adminPath":        cfg.AdminPath,
+				"antiBotMode":      cfg.AntiBot.Mode,
+				"turnstileSiteKey": cfg.EffectiveTurnstileSiteKey(),
+			})
 		default:
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		}

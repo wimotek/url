@@ -344,16 +344,18 @@ func (s *Service) VerifyBotChallenge(token, answer, honeypot string) error {
 func (s *Service) VerifyTurnstile(ctx context.Context, token, remoteIP string) error {
 	secret := s.cfg.Get().EffectiveTurnstileSecretKey()
 	if secret == "" {
-		return nil
-	}
-	if strings.TrimSpace(token) == "" {
 		s.RecordBlocked()
-		return errors.New("missing Cloudflare Turnstile verification token")
+		return errors.New("Cloudflare Turnstile Secret Key 未配置，请在后台「系统与 OAuth」或环境变量 TURNSTILE_SECRET_KEY 中填写")
+	}
+	cleanToken := strings.TrimSpace(token)
+	if cleanToken == "" {
+		s.RecordBlocked()
+		return errors.New("请先完成 Cloudflare Turnstile 人机验证")
 	}
 
 	form := url.Values{}
 	form.Set("secret", secret)
-	form.Set("response", token)
+	form.Set("response", cleanToken)
 	if remoteIP != "" {
 		form.Set("remoteip", remoteIP)
 	}
@@ -364,22 +366,26 @@ func (s *Service) VerifyTurnstile(ctx context.Context, token, remoteIP string) e
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: 6 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("turnstile siteverify request failed: %w", err)
+		return fmt.Errorf("无法连接 Cloudflare Turnstile 校验服务: %w", err)
 	}
 	defer resp.Body.Close()
 
 	var body struct {
-		Success bool `json:"success"`
+		Success    bool     `json:"success"`
+		ErrorCodes []string `json:"error-codes"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		return err
 	}
-	if !body.Success {
+	if resp.StatusCode != http.StatusOK || !body.Success {
 		s.RecordBlocked()
-		return errors.New("turnstile verification failed")
+		if len(body.ErrorCodes) > 0 {
+			return fmt.Errorf("Cloudflare Turnstile 校验失败 (%s)，请刷新验证后重试", strings.Join(body.ErrorCodes, ", "))
+		}
+		return errors.New("Cloudflare Turnstile 校验失败，请重试")
 	}
 	return nil
 }

@@ -219,17 +219,17 @@ func (c Config) EffectiveWebhookSecret() string {
 }
 
 func (c Config) EffectiveTurnstileSiteKey() string {
-	if v := strings.TrimSpace(os.Getenv("TURNSTILE_SITE_KEY")); v != "" {
+	if v := strings.TrimSpace(c.Turnstile.SiteKey); v != "" {
 		return v
 	}
-	return strings.TrimSpace(c.Turnstile.SiteKey)
+	return strings.TrimSpace(os.Getenv("TURNSTILE_SITE_KEY"))
 }
 
 func (c Config) EffectiveTurnstileSecretKey() string {
-	if v := strings.TrimSpace(os.Getenv("TURNSTILE_SECRET_KEY")); v != "" {
+	if v := strings.TrimSpace(c.Turnstile.SecretKey); v != "" {
 		return v
 	}
-	return strings.TrimSpace(c.Turnstile.SecretKey)
+	return strings.TrimSpace(os.Getenv("TURNSTILE_SECRET_KEY"))
 }
 
 func (c Config) EffectiveSMTPHost() string {

@@ -229,8 +229,36 @@ func NewRouter(d Deps) http.Handler {
 		if conn == nil {
 			return projectHost
 		}
+		siteHost := strings.ToLower(strings.TrimSpace(cfg.IssuerHostname()))
+		if siteHost == "" {
+			siteHost = projectHost
+		}
+		// Ensure website domain always exists in domains list and is marked as non-deletable system domain
+		if siteHost != "" {
+			var siteID string
+			if err := conn.QueryRow(`SELECT id FROM domains WHERE LOWER(host) = LOWER(?) LIMIT 1`, siteHost).Scan(&siteID); err == nil && siteID != "" {
+				_ = d.Store.WithWriteLock(func(c *sql.DB) error {
+					_, e := c.Exec(`UPDATE domains SET is_system = TRUE WHERE id = ?`, siteID)
+					return e
+				})
+			} else {
+				var total int
+				_ = conn.QueryRow(`SELECT COUNT(1) FROM domains`).Scan(&total)
+				makeDef := total == 0
+				_ = d.Store.WithWriteLock(func(c *sql.DB) error {
+					_, e := c.Exec(
+						`INSERT INTO domains (id, host, is_default, is_system, enabled, route_prefixes, root_redirect_enabled, root_redirect_url, allowed_tiers, dns_verified) VALUES (?, ?, ?, TRUE, TRUE, 'get', FALSE, ?, '', TRUE)`,
+						"dom_site", siteHost, makeDef, cfg.RootRedirectURL,
+					)
+					return e
+				})
+			}
+		}
 		var defHost string
-		if err := conn.QueryRow(`SELECT host FROM domains WHERE is_default = TRUE AND TRIM(host) <> '' LIMIT 1`).Scan(&defHost); err == nil && strings.TrimSpace(defHost) != "" {
+		if err := conn.QueryRow(`SELECT host FROM domains WHERE is_default = TRUE AND enabled = TRUE AND TRIM(host) <> '' LIMIT 1`).Scan(&defHost); err == nil && strings.TrimSpace(defHost) != "" {
+			return strings.TrimSpace(defHost)
+		}
+		if err := conn.QueryRow(`SELECT host FROM domains WHERE enabled = TRUE AND TRIM(host) <> '' ORDER BY is_default DESC, created_at ASC LIMIT 1`).Scan(&defHost); err == nil && strings.TrimSpace(defHost) != "" {
 			return strings.TrimSpace(defHost)
 		}
 		var firstID, firstHost string
@@ -243,7 +271,7 @@ func NewRouter(d Deps) http.Handler {
 		}
 		_ = d.Store.WithWriteLock(func(c *sql.DB) error {
 			_, e := c.Exec(
-				`INSERT INTO domains (id, host, is_default, root_redirect_enabled, root_redirect_url, allowed_tiers, dns_verified) VALUES (?, ?, TRUE, FALSE, ?, '', TRUE)`,
+				`INSERT INTO domains (id, host, is_default, is_system, enabled, route_prefixes, root_redirect_enabled, root_redirect_url, allowed_tiers, dns_verified) VALUES (?, ?, TRUE, TRUE, TRUE, 'get', FALSE, ?, '', TRUE)`,
 				"dom_primary", projectHost, cfg.RootRedirectURL,
 			)
 			return e
@@ -1768,24 +1796,55 @@ func NewRouter(d Deps) http.Handler {
 		if conn == nil {
 			return groups
 		}
-		rows, err := conn.Query(`SELECT id, name, description, created_at FROM link_groups ORDER BY created_at ASC`)
+		rows, err := conn.Query(`SELECT id, name, description, parent_id, sort_order, created_at FROM link_groups ORDER BY sort_order ASC, created_at ASC`)
 		if err != nil {
 			return groups
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var gid, gname, gdesc string
+			var parentID sql.NullString
+			var sortOrder int
 			var gcreated time.Time
-			if rows.Scan(&gid, &gname, &gdesc, &gcreated) == nil {
+			if rows.Scan(&gid, &gname, &gdesc, &parentID, &sortOrder, &gcreated) == nil {
+				var parentOut any = nil
+				if parentID.Valid && strings.TrimSpace(parentID.String) != "" {
+					parentOut = strings.TrimSpace(parentID.String)
+				}
 				groups = append(groups, map[string]any{
 					"id":          gid,
 					"name":        gname,
 					"description": gdesc,
+					"parentId":    parentOut,
+					"sortOrder":   sortOrder,
 					"createdAt":   gcreated.UTC().Format(time.RFC3339),
 				})
 			}
 		}
 		return groups
+	}
+
+	isGoGroupDescendant := func(conn *sql.DB, candidateID, ancestorID string) bool {
+		if conn == nil || candidateID == "" || ancestorID == "" {
+			return false
+		}
+		visited := map[string]bool{}
+		curr := candidateID
+		for curr != "" && !visited[curr] {
+			if curr == ancestorID {
+				return true
+			}
+			visited[curr] = true
+			var parent sql.NullString
+			if err := conn.QueryRow(`SELECT parent_id FROM link_groups WHERE id = ?`, curr).Scan(&parent); err != nil {
+				break
+			}
+			if !parent.Valid {
+				break
+			}
+			curr = strings.TrimSpace(parent.String)
+		}
+		return false
 	}
 
 	computeUserQuota := func(conn *sql.DB, u *authUser, cfg config.Config) (used int, limit *int, remaining *int, allowed bool, reason string) {
@@ -1818,6 +1877,73 @@ func NewRouter(d Deps) http.Handler {
 		return used, nil, nil, true, ""
 	}
 
+	parseDomainPrefixesCSV := func(csv string) []string {
+		out := make([]string, 0)
+		seen := map[string]struct{}{}
+		for _, part := range strings.Split(csv, ",") {
+			p := config.NormalizeShortLinkPrefix(part)
+			if p == "" {
+				continue
+			}
+			if _, ok := seen[p]; ok {
+				continue
+			}
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+		return out
+	}
+
+	loadDomainPolicy := func(conn *sql.DB, domHost string, fallback []string) (bool, bool, []string) {
+		if conn == nil || strings.TrimSpace(domHost) == "" {
+			return true, false, fallback
+		}
+		var enabled, isSys bool
+		var prefixesCSV string
+		err := conn.QueryRow(
+			`SELECT COALESCE(enabled, TRUE), COALESCE(is_system, FALSE), COALESCE(route_prefixes, '') FROM domains WHERE LOWER(host) = LOWER(?) LIMIT 1`,
+			strings.TrimSpace(domHost),
+		).Scan(&enabled, &isSys, &prefixesCSV)
+		if err != nil {
+			return true, false, fallback
+		}
+		return enabled, isSys, parseDomainPrefixesCSV(prefixesCSV)
+	}
+
+	loadAllActivePrefixes := func(conn *sql.DB, cfg config.Config) []string {
+		seen := map[string]struct{}{}
+		out := make([]string, 0)
+		add := func(raw string) {
+			p := config.NormalizeShortLinkPrefix(raw)
+			if p == "" {
+				return
+			}
+			if _, ok := seen[p]; ok {
+				return
+			}
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+		for _, p := range cfg.EffectiveShortLinkPrefixes() {
+			add(p)
+		}
+		if conn != nil {
+			rows, err := conn.Query(`SELECT COALESCE(route_prefixes, '') FROM domains`)
+			if err == nil {
+				for rows.Next() {
+					var csv string
+					if rows.Scan(&csv) == nil {
+						for _, p := range parseDomainPrefixesCSV(csv) {
+							add(p)
+						}
+					}
+				}
+				_ = rows.Close()
+			}
+		}
+		return out
+	}
+
 	checkDomainTier := func(conn *sql.DB, u *authUser, domHost string) (bool, string) {
 		if isAdminRole(u.Role) || conn == nil {
 			return true, ""
@@ -1847,8 +1973,10 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusOK, map[string]any{"groups": loadLinkGroups(conn)})
 		case http.MethodPost:
 			var req struct {
-				Name        string `json:"name"`
-				Description string `json:"description"`
+				Name        string  `json:"name"`
+				Description string  `json:"description"`
+				ParentID    *string `json:"parentId"`
+				SortOrder   int     `json:"sortOrder"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -1859,15 +1987,36 @@ func NewRouter(d Deps) http.Handler {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "分组名称不能为空且不超过 64 个字符"})
 				return
 			}
+			var parentID any = nil
+			var parentClean string
+			if req.ParentID != nil && strings.TrimSpace(*req.ParentID) != "" {
+				parentClean = strings.TrimSpace(*req.ParentID)
+				var exists int
+				if err := conn.QueryRow(`SELECT COUNT(1) FROM link_groups WHERE id = ?`, parentClean).Scan(&exists); err != nil || exists == 0 {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "上级分组不存在"})
+					return
+				}
+				parentID = parentClean
+			}
+			var dup int
+			if parentClean == "" {
+				_ = conn.QueryRow(`SELECT COUNT(1) FROM link_groups WHERE (parent_id IS NULL OR parent_id = '') AND LOWER(name) = LOWER(?)`, name).Scan(&dup)
+			} else {
+				_ = conn.QueryRow(`SELECT COUNT(1) FROM link_groups WHERE parent_id = ? AND LOWER(name) = LOWER(?)`, parentClean, name).Scan(&dup)
+			}
+			if dup > 0 {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "当前层级已存在同名分组"})
+				return
+			}
 			desc := strings.TrimSpace(req.Description)
 			newID := "grp_" + auth.RandomToken(4)
 			now := time.Now().UTC()
 			err := d.Store.WithWriteLock(func(c *sql.DB) error {
-				_, e := c.Exec(`INSERT INTO link_groups (id, name, description, created_at) VALUES (?, ?, ?, ?)`, newID, name, desc, now)
+				_, e := c.Exec(`INSERT INTO link_groups (id, name, description, parent_id, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?)`, newID, name, desc, parentID, req.SortOrder, now)
 				return e
 			})
 			if err != nil {
-				writeJSON(w, http.StatusConflict, map[string]string{"error": "分组名称已存在或创建失败"})
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "分组创建失败"})
 				return
 			}
 			d.Audit.Record(u.Email, "group.create", name, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Created link group")
@@ -1876,6 +2025,8 @@ func NewRouter(d Deps) http.Handler {
 					"id":          newID,
 					"name":        name,
 					"description": desc,
+					"parentId":    parentID,
+					"sortOrder":   req.SortOrder,
 					"createdAt":   now.Format(time.RFC3339),
 				},
 			})
@@ -1889,40 +2040,179 @@ func NewRouter(d Deps) http.Handler {
 		if !ok {
 			return
 		}
-		if r.Method != http.MethodDelete {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-			return
-		}
-		if !isAdminRole(u.Role) {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅管理员可删除短链分组"})
-			return
-		}
 		gid := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/groups/"))
 		if gid == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "group id required"})
 			return
 		}
-		err := d.Store.WithWriteLock(func(c *sql.DB) error {
-			_, _ = c.Exec(`UPDATE short_links SET group_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE group_id = ?`, gid)
-			res, e := c.Exec(`DELETE FROM link_groups WHERE id = ?`, gid)
-			if e != nil {
+		conn := d.Store.DB()
+
+		switch r.Method {
+		case http.MethodPatch, http.MethodPut:
+			var curName, curDesc string
+			var curParent sql.NullString
+			var curSort int
+			if err := conn.QueryRow(`SELECT name, description, parent_id, sort_order FROM link_groups WHERE id = ?`, gid).Scan(&curName, &curDesc, &curParent, &curSort); err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "分组不存在"})
+				return
+			}
+			var req struct {
+				Name        *string `json:"name"`
+				Description *string `json:"description"`
+				ParentID    *string `json:"parentId"`
+				HasParent   bool    `json:"-"`
+				SortOrder   *int    `json:"sortOrder"`
+			}
+			var raw map[string]json.RawMessage
+			if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+				return
+			}
+			if b, ok := raw["name"]; ok {
+				var v string
+				if json.Unmarshal(b, &v) == nil {
+					req.Name = &v
+				}
+			}
+			if b, ok := raw["description"]; ok {
+				var v string
+				if json.Unmarshal(b, &v) == nil {
+					req.Description = &v
+				}
+			}
+			if b, ok := raw["parentId"]; ok {
+				req.HasParent = true
+				trimmed := strings.TrimSpace(string(b))
+				if trimmed != "null" && trimmed != `""` {
+					var v string
+					if json.Unmarshal(b, &v) == nil {
+						req.ParentID = &v
+					}
+				}
+			}
+			if b, ok := raw["sortOrder"]; ok {
+				var v int
+				if json.Unmarshal(b, &v) == nil {
+					req.SortOrder = &v
+				}
+			}
+
+			nextName := curName
+			if req.Name != nil {
+				nextName = strings.TrimSpace(*req.Name)
+			}
+			if nextName == "" || len([]rune(nextName)) > 64 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "分组名称不能为空且不超过 64 个字符"})
+				return
+			}
+			nextDesc := curDesc
+			if req.Description != nil {
+				nextDesc = strings.TrimSpace(*req.Description)
+			}
+			nextSort := curSort
+			if req.SortOrder != nil {
+				nextSort = *req.SortOrder
+			}
+			nextParent := ""
+			if curParent.Valid {
+				nextParent = strings.TrimSpace(curParent.String)
+			}
+			if req.HasParent {
+				if req.ParentID == nil || strings.TrimSpace(*req.ParentID) == "" {
+					nextParent = ""
+				} else {
+					nextParent = strings.TrimSpace(*req.ParentID)
+				}
+			}
+			if nextParent != "" {
+				if nextParent == gid {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不能将分组移动到自身下面"})
+					return
+				}
+				var exists int
+				if err := conn.QueryRow(`SELECT COUNT(1) FROM link_groups WHERE id = ?`, nextParent).Scan(&exists); err != nil || exists == 0 {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "目标上级分组不存在"})
+					return
+				}
+				if isGoGroupDescendant(conn, nextParent, gid) {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不能将分组移动到其子分组下面"})
+					return
+				}
+			}
+			var dup int
+			if nextParent == "" {
+				_ = conn.QueryRow(`SELECT COUNT(1) FROM link_groups WHERE id <> ? AND (parent_id IS NULL OR parent_id = '') AND LOWER(name) = LOWER(?)`, gid, nextName).Scan(&dup)
+			} else {
+				_ = conn.QueryRow(`SELECT COUNT(1) FROM link_groups WHERE id <> ? AND parent_id = ? AND LOWER(name) = LOWER(?)`, gid, nextParent, nextName).Scan(&dup)
+			}
+			if dup > 0 {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "目标层级已存在同名分组"})
+				return
+			}
+			var parentArg any = nil
+			if nextParent != "" {
+				parentArg = nextParent
+			}
+			err := d.Store.WithWriteLock(func(c *sql.DB) error {
+				_, e := c.Exec(`UPDATE link_groups SET name = ?, description = ?, parent_id = ?, sort_order = ? WHERE id = ?`, nextName, nextDesc, parentArg, nextSort, gid)
 				return e
+			})
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
 			}
-			if rowsAffected, _ := res.RowsAffected(); rowsAffected == 0 {
-				return sql.ErrNoRows
+			d.Audit.Record(u.Email, "group.update", nextName, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Updated/moved link group")
+			writeJSON(w, http.StatusOK, map[string]any{
+				"group": map[string]any{
+					"id":          gid,
+					"name":        nextName,
+					"description": nextDesc,
+					"parentId":    parentArg,
+					"sortOrder":   nextSort,
+				},
+				"groups": loadLinkGroups(conn),
+			})
+		case http.MethodDelete:
+			if !isAdminRole(u.Role) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅管理员可删除短链分组"})
+				return
 			}
-			return nil
-		})
-		if err == sql.ErrNoRows {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "group not found"})
-			return
+			err := d.Store.WithWriteLock(func(c *sql.DB) error {
+				var fallbackParent sql.NullString
+				if e := c.QueryRow(`SELECT parent_id FROM link_groups WHERE id = ?`, gid).Scan(&fallbackParent); e != nil {
+					if e == sql.ErrNoRows {
+						return sql.ErrNoRows
+					}
+					return e
+				}
+				var parentArg any = nil
+				if fallbackParent.Valid && strings.TrimSpace(fallbackParent.String) != "" {
+					parentArg = strings.TrimSpace(fallbackParent.String)
+				}
+				_, _ = c.Exec(`UPDATE link_groups SET parent_id = ? WHERE parent_id = ?`, parentArg, gid)
+				_, _ = c.Exec(`UPDATE short_links SET group_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE group_id = ?`, gid)
+				res, e := c.Exec(`DELETE FROM link_groups WHERE id = ?`, gid)
+				if e != nil {
+					return e
+				}
+				if rowsAffected, _ := res.RowsAffected(); rowsAffected == 0 {
+					return sql.ErrNoRows
+				}
+				return nil
+			})
+			if err == sql.ErrNoRows {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "group not found"})
+				return
+			}
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			d.Audit.Record(u.Email, "group.delete", gid, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Deleted link group, promoted children, and ungrouped links")
+			writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		}
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-			return
-		}
-		d.Audit.Record(u.Email, "group.delete", gid, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Deleted link group and ungrouped links")
-		writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 	})
 
 	// =========================================================================
@@ -1944,7 +2234,7 @@ func NewRouter(d Deps) http.Handler {
 			}
 			defaultDom := ensureDefaultDomain(conn, cfg, r)
 			query := `
-				SELECT l.id, l.slug, l.domain, l.target_url, l.title, l.group_id, COALESCE(g.name, ''),
+				SELECT l.id, COALESCE(l.prefix, ''), l.slug, l.domain, l.target_url, l.title, l.group_id, COALESCE(g.name, ''),
 				       l.seo_description, l.seo_indexable, l.redirect_code, l.cache_ttl_seconds,
 				       l.password_hash, l.expires_at, l.max_clicks, l.clicks, l.unique_clicks,
 				       l.enabled, l.is_system_protected, l.owner_id, COALESCE(usr.name, l.owner_id),
@@ -1967,7 +2257,7 @@ func NewRouter(d Deps) http.Handler {
 			defer rows.Close()
 			list := make([]map[string]any, 0)
 			for rows.Next() {
-				var id, slug, dom, target, title, groupName, seoDesc, pwdHash, ownerID, ownerName string
+				var id, prefix, slug, dom, target, title, groupName, seoDesc, pwdHash, ownerID, ownerName string
 				var groupID sql.NullString
 				var seoIdx, enabled, protected bool
 				var redir, ttl, healthCode int
@@ -1977,7 +2267,7 @@ func NewRouter(d Deps) http.Handler {
 				var expiresAt, healthCheckedAt sql.NullTime
 				var createdAt, updatedAt time.Time
 				if err := rows.Scan(
-					&id, &slug, &dom, &target, &title, &groupID, &groupName,
+					&id, &prefix, &slug, &dom, &target, &title, &groupID, &groupName,
 					&seoDesc, &seoIdx, &redir, &ttl,
 					&pwdHash, &expiresAt, &maxClicks, &clicks, &uniqueClicks,
 					&enabled, &protected, &ownerID, &ownerName,
@@ -1986,6 +2276,7 @@ func NewRouter(d Deps) http.Handler {
 					if strings.TrimSpace(dom) == "" {
 						dom = defaultDom
 					}
+					prefix = config.NormalizeShortLinkPrefix(prefix)
 					var grpVal any
 					if groupID.Valid && groupID.String != "" {
 						grpVal = groupID.String
@@ -2004,6 +2295,7 @@ func NewRouter(d Deps) http.Handler {
 					}
 					list = append(list, map[string]any{
 						"id":                id,
+						"prefix":            prefix,
 						"slug":              slug,
 						"domain":            dom,
 						"targetUrl":         target,
@@ -2038,9 +2330,11 @@ func NewRouter(d Deps) http.Handler {
 				policies = config.DefaultTierPolicies()
 			}
 			writeJSON(w, http.StatusOK, map[string]any{
-				"links":        list,
-				"groups":       loadLinkGroups(conn),
-				"tierPolicies": policies,
+				"links":                  list,
+				"groups":                 loadLinkGroups(conn),
+				"tierPolicies":           policies,
+				"shortLinkPrefixes":      loadAllActivePrefixes(conn, cfg),
+				"defaultShortLinkPrefix": cfg.EffectiveDefaultShortLinkPrefix(),
 				"currentUserQuota": map[string]any{
 					"tier":      u.Tier,
 					"used":      used,
@@ -2063,6 +2357,7 @@ func NewRouter(d Deps) http.Handler {
 
 			var req struct {
 				TargetURL         string  `json:"targetUrl"`
+				Prefix            *string `json:"prefix"`
 				Slug              string  `json:"slug"`
 				Domain            string  `json:"domain"`
 				GroupID           *string `json:"groupId"`
@@ -2084,18 +2379,48 @@ func NewRouter(d Deps) http.Handler {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "targetUrl must be a valid http/https URL"})
 				return
 			}
-			slug := strings.Trim(strings.TrimSpace(req.Slug), "/")
-			if slug == "" {
-				slug = auth.RandomToken(3)
-			}
-			if strings.EqualFold("/"+slug, cfg.AdminPath) || isReservedSlug(slug) {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "slug conflicts with a reserved system route"})
-				return
-			}
 			dom := strings.TrimSpace(req.Domain)
 			if dom == "" {
 				dom = ensureDefaultDomain(conn, cfg, r)
 			}
+			domEnabled, _, domPrefixes := loadDomainPolicy(conn, dom, cfg.EffectiveShortLinkPrefixes())
+			if !domEnabled {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("域名 \"%s\" 已被禁用，无法创建新短链", dom)})
+				return
+			}
+			prefix := cfg.EffectiveDefaultShortLinkPrefix()
+			if req.Prefix != nil {
+				prefix = config.NormalizeShortLinkPrefix(*req.Prefix)
+			}
+			if prefix != "" {
+				if _, pErr := config.ValidateShortLinkPrefix(prefix, cfg.AdminPath); pErr != "" {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": pErr})
+					return
+				}
+				prefixAllowed := false
+				for _, ap := range domPrefixes {
+					if ap == prefix {
+						prefixAllowed = true
+						break
+					}
+				}
+				if !prefixAllowed {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("域名 \"%s\" 未启用路由前缀 \"/%s/\"，请先在域名列表中配置", dom, prefix)})
+					return
+				}
+			}
+			slug := strings.Trim(strings.TrimSpace(req.Slug), "/")
+			if slug == "" {
+				slug = auth.RandomToken(3)
+			} else if !config.IsValidShortLinkSlug(slug) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "短码仅支持字母、数字、连字符(-)和下划线(_)，长度 1-64 位，且不能包含斜杠"})
+				return
+			}
+			if prefix == "" && (strings.EqualFold("/"+slug, cfg.AdminPath) || isReservedSlug(slug)) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "slug conflicts with a reserved system route"})
+				return
+			}
+			shortPath := config.FormatShortPath(prefix, slug)
 			if okDom, domReason := checkDomainTier(conn, u, dom); !okDom {
 				d.Audit.Record(u.Email, "link.domain_denied", dom, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "blocked", domReason)
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": domReason})
@@ -2156,22 +2481,26 @@ func NewRouter(d Deps) http.Handler {
 			}
 			title := strings.TrimSpace(req.Title)
 			if title == "" {
-				title = slug
+				title = shortPath
 			}
 			targetURL := strings.TrimSpace(req.TargetURL)
 			newID := "lnk_" + auth.RandomToken(6)
 			now := time.Now().UTC()
 			err := d.Store.WithWriteLock(func(c *sql.DB) error {
 				_, e := c.Exec(
-					`INSERT INTO short_links (id, slug, domain, target_url, title, group_id, seo_description, seo_indexable, redirect_code, cache_ttl_seconds, password_hash, expires_at, max_clicks, enabled, is_system_protected, owner_id, health_status, health_http_code, health_error, created_at, updated_at)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, ?, ?, 'unknown', 0, '', ?, ?)`,
-					newID, slug, dom, targetURL, title, groupIDVal, strings.TrimSpace(req.SeoDescription), seoIdx, redirectCode, cacheTTL, pwdHash, expVal, maxClicksVal, req.IsSystemProtected, u.ID, now, now,
+					`INSERT INTO short_links (id, prefix, slug, domain, target_url, title, group_id, seo_description, seo_indexable, redirect_code, cache_ttl_seconds, password_hash, expires_at, max_clicks, enabled, is_system_protected, owner_id, health_status, health_http_code, health_error, created_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, ?, ?, 'unknown', 0, '', ?, ?)`,
+					newID, prefix, slug, dom, targetURL, title, groupIDVal, strings.TrimSpace(req.SeoDescription), seoIdx, redirectCode, cacheTTL, pwdHash, expVal, maxClicksVal, req.IsSystemProtected, u.ID, now, now,
 				)
 				return e
 			})
 			if err != nil {
-				writeJSON(w, http.StatusConflict, map[string]string{"error": "short link slug already exists or DB error"})
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "short link already exists at this domain/prefix/slug or DB error"})
 				return
+			}
+			if d.Cache != nil {
+				_ = d.Cache.Delete(r.Context(), "neg:"+strings.ToLower(dom)+":"+prefix+":"+strings.ToLower(slug))
+				_ = d.Cache.Delete(r.Context(), "slug:"+strings.ToLower(dom)+":"+prefix+":"+strings.ToLower(slug))
 			}
 
 			// Non-blocking background URL health check on create
@@ -2184,14 +2513,17 @@ func NewRouter(d Deps) http.Handler {
 				}(newID, targetURL, timeoutSec)
 			}
 
-			d.Audit.Record(u.Email, "create_link", "/"+slug, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("HTTP %d (TTL=%ds, Group=%s)", redirectCode, cacheTTL, groupName))
+			d.Audit.Record(u.Email, "create_link", "/"+shortPath, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("HTTP %d (TTL=%ds, Group=%s)", redirectCode, cacheTTL, groupName))
 			writeJSON(w, http.StatusCreated, map[string]any{
 				"id":              newID,
+				"prefix":          prefix,
 				"slug":            slug,
+				"shortUrl":        "https://" + dom + "/" + shortPath,
 				"redirectCode":    redirectCode,
 				"cacheTtlSeconds": cacheTTL,
 				"link": map[string]any{
 					"id":                newID,
+					"prefix":            prefix,
 					"slug":              slug,
 					"domain":            dom,
 					"targetUrl":         targetURL,
@@ -2320,13 +2652,15 @@ func NewRouter(d Deps) http.Handler {
 
 		affected := 0
 		skippedProtected := 0
+		invalidateKeys := make([]string, 0)
 		_ = d.Store.WithWriteLock(func(c *sql.DB) error {
 			for _, id := range req.IDs {
-				var ownerID string
+				var ownerID, bPrefix, bSlug, bDom string
 				var protected bool
-				if err := c.QueryRow(`SELECT owner_id, is_system_protected FROM short_links WHERE id = ?`, id).Scan(&ownerID, &protected); err != nil {
+				if err := c.QueryRow(`SELECT owner_id, COALESCE(prefix, ''), slug, domain, is_system_protected FROM short_links WHERE id = ?`, id).Scan(&ownerID, &bPrefix, &bSlug, &bDom, &protected); err != nil {
 					continue
 				}
+				bPrefix = config.NormalizeShortLinkPrefix(bPrefix)
 				if !isAdminRole(u.Role) && ownerID != u.ID {
 					skippedProtected++
 					continue
@@ -2339,14 +2673,17 @@ func NewRouter(d Deps) http.Handler {
 					}
 					if _, err := c.Exec(`DELETE FROM short_links WHERE id = ? AND is_system_protected = FALSE`, id); err == nil {
 						affected++
+						invalidateKeys = append(invalidateKeys, "slug:"+strings.ToLower(bDom)+":"+bPrefix+":"+strings.ToLower(bSlug), "neg:"+strings.ToLower(bDom)+":"+bPrefix+":"+strings.ToLower(bSlug))
 					}
 				case "enable":
 					if _, err := c.Exec(`UPDATE short_links SET enabled = TRUE, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, id); err == nil {
 						affected++
+						invalidateKeys = append(invalidateKeys, "slug:"+strings.ToLower(bDom)+":"+bPrefix+":"+strings.ToLower(bSlug), "neg:"+strings.ToLower(bDom)+":"+bPrefix+":"+strings.ToLower(bSlug))
 					}
 				case "pause":
 					if _, err := c.Exec(`UPDATE short_links SET enabled = FALSE, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, id); err == nil {
 						affected++
+						invalidateKeys = append(invalidateKeys, "slug:"+strings.ToLower(bDom)+":"+bPrefix+":"+strings.ToLower(bSlug))
 					}
 				case "set_group":
 					if _, err := c.Exec(`UPDATE short_links SET group_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, resolvedGroupID, id); err == nil {
@@ -2369,11 +2706,17 @@ func NewRouter(d Deps) http.Handler {
 					}
 					if _, err := c.Exec(`UPDATE short_links SET redirect_code = ?, cache_ttl_seconds = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, code, ttl, id); err == nil {
 						affected++
+						invalidateKeys = append(invalidateKeys, "slug:"+strings.ToLower(bDom)+":"+bPrefix+":"+strings.ToLower(bSlug))
 					}
 				}
 			}
 			return nil
 		})
+		if d.Cache != nil {
+			for _, k := range invalidateKeys {
+				_ = d.Cache.Delete(r.Context(), k)
+			}
+		}
 		d.Audit.Record(u.Email, "link.batch_"+req.Action, fmt.Sprintf("%d links", affected), clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("Affected %d, skipped %d", affected, skippedProtected))
 		writeJSON(w, http.StatusOK, map[string]any{"affected": affected, "skippedProtected": skippedProtected})
 	})
@@ -2394,8 +2737,8 @@ func NewRouter(d Deps) http.Handler {
 				return
 			}
 			id := strings.TrimSuffix(rest, "/check-health")
-			var slug, dom, target, ownerID string
-			err := conn.QueryRow(`SELECT slug, domain, target_url, owner_id FROM short_links WHERE id = ?`, id).Scan(&slug, &dom, &target, &ownerID)
+			var prefix, slug, dom, target, ownerID string
+			err := conn.QueryRow(`SELECT COALESCE(prefix, ''), slug, domain, target_url, owner_id FROM short_links WHERE id = ?`, id).Scan(&prefix, &slug, &dom, &target, &ownerID)
 			if err == sql.ErrNoRows {
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "short link not found"})
 				return
@@ -2404,6 +2747,7 @@ func NewRouter(d Deps) http.Handler {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 				return
 			}
+			prefix = config.NormalizeShortLinkPrefix(prefix)
 			timeoutSec := healthcheck.NormalizeTimeoutSec(d.Config.Get().HealthCheck.TimeoutSeconds)
 			res := healthcheck.CheckAndSaveLink(r.Context(), d.Store, id, target, timeoutSec)
 			auditStatus := "success"
@@ -2412,11 +2756,12 @@ func NewRouter(d Deps) http.Handler {
 				auditStatus = "failed"
 				auditDetail = fmt.Sprintf("%s (%dms)", res.Error, res.LatencyMs)
 			}
-			d.Audit.Record(u.Email, "link.health_check", dom+"/"+slug, clientIP(r), d.GeoIP.Lookup(r).CountryCode, auditStatus, auditDetail)
+			d.Audit.Record(u.Email, "link.health_check", dom+"/"+config.FormatShortPath(prefix, slug), clientIP(r), d.GeoIP.Lookup(r).CountryCode, auditStatus, auditDetail)
 			writeJSON(w, http.StatusOK, map[string]any{
 				"probe": res,
 				"link": map[string]any{
 					"id":              id,
+					"prefix":          prefix,
 					"slug":            slug,
 					"domain":          dom,
 					"targetUrl":       target,
@@ -2436,17 +2781,18 @@ func NewRouter(d Deps) http.Handler {
 				return
 			}
 			id := strings.TrimSuffix(rest, "/stats")
-			var slug, dom, target, title, ownerID string
+			var prefix, slug, dom, target, title, ownerID string
 			var redir, ttl int
 			var clicks, uniqueClicks int64
 			err := conn.QueryRow(
-				`SELECT slug, domain, target_url, title, redirect_code, cache_ttl_seconds, clicks, unique_clicks, owner_id FROM short_links WHERE id = ?`,
+				`SELECT COALESCE(prefix, ''), slug, domain, target_url, title, redirect_code, cache_ttl_seconds, clicks, unique_clicks, owner_id FROM short_links WHERE id = ?`,
 				id,
-			).Scan(&slug, &dom, &target, &title, &redir, &ttl, &clicks, &uniqueClicks, &ownerID)
+			).Scan(&prefix, &slug, &dom, &target, &title, &redir, &ttl, &clicks, &uniqueClicks, &ownerID)
 			if err == sql.ErrNoRows {
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "short link not found"})
 				return
 			}
+			prefix = config.NormalizeShortLinkPrefix(prefix)
 			if !isAdminRole(u.Role) && ownerID != u.ID {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 				return
@@ -2499,7 +2845,7 @@ func NewRouter(d Deps) http.Handler {
 
 			writeJSON(w, http.StatusOK, map[string]any{
 				"link": map[string]any{
-					"id": id, "slug": slug, "domain": dom, "targetUrl": target, "title": title,
+					"id": id, "prefix": prefix, "slug": slug, "domain": dom, "targetUrl": target, "title": title,
 					"redirectCode": redir, "cacheTtlSeconds": ttl,
 				},
 				"totalClicks":    clicks,
@@ -2511,20 +2857,21 @@ func NewRouter(d Deps) http.Handler {
 		}
 
 		id := rest
-		var ownerID, slug, curDomain, targetURL, title, seoDesc, pwdHash string
+		var ownerID, curPrefix, slug, curDomain, targetURL, title, seoDesc, pwdHash string
 		var groupID sql.NullString
 		var expiresAt sql.NullTime
 		var maxClicks sql.NullInt64
 		var protected, enabled, seoIdx bool
 		var curCode, curTTL int
 		err := conn.QueryRow(
-			`SELECT owner_id, slug, domain, target_url, title, group_id, seo_description, password_hash, expires_at, max_clicks, is_system_protected, enabled, seo_indexable, redirect_code, cache_ttl_seconds FROM short_links WHERE id = ?`,
+			`SELECT owner_id, COALESCE(prefix, ''), slug, domain, target_url, title, group_id, seo_description, password_hash, expires_at, max_clicks, is_system_protected, enabled, seo_indexable, redirect_code, cache_ttl_seconds FROM short_links WHERE id = ?`,
 			id,
-		).Scan(&ownerID, &slug, &curDomain, &targetURL, &title, &groupID, &seoDesc, &pwdHash, &expiresAt, &maxClicks, &protected, &enabled, &seoIdx, &curCode, &curTTL)
+		).Scan(&ownerID, &curPrefix, &slug, &curDomain, &targetURL, &title, &groupID, &seoDesc, &pwdHash, &expiresAt, &maxClicks, &protected, &enabled, &seoIdx, &curCode, &curTTL)
 		if err == sql.ErrNoRows {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "short link not found"})
 			return
 		}
+		curPrefix = config.NormalizeShortLinkPrefix(curPrefix)
 		if !isAdminRole(u.Role) && ownerID != u.ID {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 			return
@@ -2536,6 +2883,7 @@ func NewRouter(d Deps) http.Handler {
 
 		switch r.Method {
 		case http.MethodPatch:
+			cfg := d.Config.Get()
 			rawBytes, readErr := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 			if readErr != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -2548,6 +2896,7 @@ func NewRouter(d Deps) http.Handler {
 			}
 			var req struct {
 				TargetURL         *string `json:"targetUrl"`
+				Prefix            *string `json:"prefix"`
 				Domain            *string `json:"domain"`
 				GroupID           *string `json:"groupId"`
 				Title             *string `json:"title"`
@@ -2583,26 +2932,65 @@ func NewRouter(d Deps) http.Handler {
 				}
 			}
 			if strings.TrimSpace(curDomain) == "" {
-				curDomain = ensureDefaultDomain(conn, d.Config.Get(), r)
+				curDomain = ensureDefaultDomain(conn, cfg, r)
 			}
+			oldDomain := curDomain
+			oldPrefix := curPrefix
+			nextDomain := curDomain
+			nextPrefix := curPrefix
 			if req.Domain != nil {
 				nextDom := strings.TrimSpace(*req.Domain)
 				if nextDom == "" {
-					nextDom = ensureDefaultDomain(conn, d.Config.Get(), r)
+					nextDom = ensureDefaultDomain(conn, cfg, r)
 				}
-				if nextDom != curDomain {
-					if okDom, domReason := checkDomainTier(conn, u, nextDom); !okDom {
-						writeJSON(w, http.StatusForbidden, map[string]string{"error": domReason})
+				nextDomain = nextDom
+			}
+			if nextDomain != curDomain {
+				nextDomEnabled, _, _ := loadDomainPolicy(conn, nextDomain, cfg.EffectiveShortLinkPrefixes())
+				if !nextDomEnabled {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("域名 \"%s\" 已被禁用，无法迁入短链", nextDomain)})
+					return
+				}
+				if okDom, domReason := checkDomainTier(conn, u, nextDomain); !okDom {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": domReason})
+					return
+				}
+			}
+			if req.Prefix != nil {
+				nextPrefix = config.NormalizeShortLinkPrefix(*req.Prefix)
+				if nextPrefix != curPrefix || nextDomain != curDomain {
+					if nextPrefix != "" {
+						if _, pErr := config.ValidateShortLinkPrefix(nextPrefix, cfg.AdminPath); pErr != "" {
+							writeJSON(w, http.StatusBadRequest, map[string]string{"error": pErr})
+							return
+						}
+						_, _, targetPrefixes := loadDomainPolicy(conn, nextDomain, cfg.EffectiveShortLinkPrefixes())
+						prefixAllowed := false
+						for _, ap := range targetPrefixes {
+							if ap == nextPrefix {
+								prefixAllowed = true
+								break
+							}
+						}
+						if !prefixAllowed {
+							writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("域名 \"%s\" 未启用路由前缀 \"/%s/\"，请先在域名列表中配置", nextDomain, nextPrefix)})
+							return
+						}
+					} else if strings.EqualFold("/"+slug, cfg.AdminPath) || isReservedSlug(slug) {
+						writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("短码 \"%s\" 与系统保留路径冲突，无法迁移到根路径", slug)})
 						return
 					}
-					var dup int
-					_ = conn.QueryRow(`SELECT COUNT(1) FROM short_links WHERE domain = ? AND slug = ? AND id <> ?`, nextDom, slug, id).Scan(&dup)
-					if dup > 0 {
-						writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("短码 %s 在域名 %s 下已存在", slug, nextDom)})
-						return
-					}
-					curDomain = nextDom
 				}
+			}
+			if nextDomain != curDomain || nextPrefix != curPrefix {
+				var dup int
+				_ = conn.QueryRow(`SELECT COUNT(1) FROM short_links WHERE domain = ? AND COALESCE(prefix, '') = ? AND slug = ? AND id <> ?`, nextDomain, nextPrefix, slug, id).Scan(&dup)
+				if dup > 0 {
+					writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("短链 /%s 在域名 %s 下已存在", config.FormatShortPath(nextPrefix, slug), nextDomain)})
+					return
+				}
+				curDomain = nextDomain
+				curPrefix = nextPrefix
 			}
 			if _, hasGroupKey := rawMap["groupId"]; hasGroupKey {
 				if req.GroupID == nil || strings.TrimSpace(*req.GroupID) == "" {
@@ -2685,14 +3073,14 @@ func NewRouter(d Deps) http.Handler {
 			err = d.Store.WithWriteLock(func(c *sql.DB) error {
 				if targetChanged {
 					_, e := c.Exec(
-						`UPDATE short_links SET domain = ?, target_url = ?, title = ?, group_id = ?, seo_description = ?, password_hash = ?, expires_at = ?, max_clicks = ?, enabled = ?, is_system_protected = ?, seo_indexable = ?, redirect_code = ?, cache_ttl_seconds = ?, health_status = 'unknown', health_http_code = 0, health_error = '', health_checked_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-						curDomain, targetURL, title, grpArg, seoDesc, pwdHash, expArg, maxArg, enabled, protected, seoIdx, curCode, curTTL, id,
+						`UPDATE short_links SET prefix = ?, domain = ?, target_url = ?, title = ?, group_id = ?, seo_description = ?, password_hash = ?, expires_at = ?, max_clicks = ?, enabled = ?, is_system_protected = ?, seo_indexable = ?, redirect_code = ?, cache_ttl_seconds = ?, health_status = 'unknown', health_http_code = 0, health_error = '', health_checked_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+						curPrefix, curDomain, targetURL, title, grpArg, seoDesc, pwdHash, expArg, maxArg, enabled, protected, seoIdx, curCode, curTTL, id,
 					)
 					return e
 				}
 				_, e := c.Exec(
-					`UPDATE short_links SET domain = ?, target_url = ?, title = ?, group_id = ?, seo_description = ?, password_hash = ?, expires_at = ?, max_clicks = ?, enabled = ?, is_system_protected = ?, seo_indexable = ?, redirect_code = ?, cache_ttl_seconds = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-					curDomain, targetURL, title, grpArg, seoDesc, pwdHash, expArg, maxArg, enabled, protected, seoIdx, curCode, curTTL, id,
+					`UPDATE short_links SET prefix = ?, domain = ?, target_url = ?, title = ?, group_id = ?, seo_description = ?, password_hash = ?, expires_at = ?, max_clicks = ?, enabled = ?, is_system_protected = ?, seo_indexable = ?, redirect_code = ?, cache_ttl_seconds = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+					curPrefix, curDomain, targetURL, title, grpArg, seoDesc, pwdHash, expArg, maxArg, enabled, protected, seoIdx, curCode, curTTL, id,
 				)
 				return e
 			})
@@ -2700,9 +3088,14 @@ func NewRouter(d Deps) http.Handler {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 				return
 			}
-			_ = d.Cache.Delete(r.Context(), "slug:"+slug)
+			if d.Cache != nil {
+				_ = d.Cache.Delete(r.Context(), "slug:"+strings.ToLower(oldDomain)+":"+oldPrefix+":"+strings.ToLower(slug))
+				_ = d.Cache.Delete(r.Context(), "neg:"+strings.ToLower(oldDomain)+":"+oldPrefix+":"+strings.ToLower(slug))
+				_ = d.Cache.Delete(r.Context(), "slug:"+strings.ToLower(curDomain)+":"+curPrefix+":"+strings.ToLower(slug))
+				_ = d.Cache.Delete(r.Context(), "neg:"+strings.ToLower(curDomain)+":"+curPrefix+":"+strings.ToLower(slug))
+				_ = d.Cache.Delete(r.Context(), "slug:"+slug)
+			}
 
-			cfg := d.Config.Get()
 			if targetChanged && cfg.HealthCheck.AutoCheckOnCreate {
 				timeoutSec := healthcheck.NormalizeTimeoutSec(cfg.HealthCheck.TimeoutSeconds)
 				go func(linkID, dst string, tSec int) {
@@ -2712,7 +3105,15 @@ func NewRouter(d Deps) http.Handler {
 				}(id, targetURL, timeoutSec)
 			}
 
-			writeJSON(w, http.StatusOK, map[string]any{"updated": true, "isSystemProtected": protected, "redirectCode": curCode, "cacheTtlSeconds": curTTL})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"updated":           true,
+				"prefix":            curPrefix,
+				"domain":            curDomain,
+				"shortUrl":          "https://" + curDomain + "/" + config.FormatShortPath(curPrefix, slug),
+				"isSystemProtected": protected,
+				"redirectCode":      curCode,
+				"cacheTtlSeconds":   curTTL,
+			})
 
 		case http.MethodDelete:
 			if protected {
@@ -2723,7 +3124,11 @@ func NewRouter(d Deps) http.Handler {
 				_, e := c.Exec(`DELETE FROM short_links WHERE id = ? AND is_system_protected = FALSE`, id)
 				return e
 			})
-			_ = d.Cache.Delete(r.Context(), "slug:"+slug)
+			if d.Cache != nil {
+				_ = d.Cache.Delete(r.Context(), "slug:"+strings.ToLower(curDomain)+":"+curPrefix+":"+strings.ToLower(slug))
+				_ = d.Cache.Delete(r.Context(), "neg:"+strings.ToLower(curDomain)+":"+curPrefix+":"+strings.ToLower(slug))
+				_ = d.Cache.Delete(r.Context(), "slug:"+slug)
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 
 		default:
@@ -2801,12 +3206,12 @@ func NewRouter(d Deps) http.Handler {
 		var recentRows *sql.Rows
 		if admin {
 			recentRows, _ = conn.QueryContext(r.Context(), `
-				SELECT c.id, COALESCE(l.slug,''), COALESCE(l.domain,''), c.referrer_host, c.referrer_url, c.referrer, c.country_code, c.region, c.device, COALESCE(l.redirect_code,302), c.created_at
+				SELECT c.id, COALESCE(l.prefix,''), COALESCE(l.slug,''), COALESCE(l.domain,''), c.referrer_host, c.referrer_url, c.referrer, c.country_code, c.region, c.device, COALESCE(l.redirect_code,302), c.created_at
 				FROM click_events c LEFT JOIN short_links l ON l.id = c.link_id
 				ORDER BY c.created_at DESC LIMIT 30`)
 		} else {
 			recentRows, _ = conn.QueryContext(r.Context(), `
-				SELECT c.id, COALESCE(l.slug,''), COALESCE(l.domain,''), c.referrer_host, c.referrer_url, c.referrer, c.country_code, c.region, c.device, COALESCE(l.redirect_code,302), c.created_at
+				SELECT c.id, COALESCE(l.prefix,''), COALESCE(l.slug,''), COALESCE(l.domain,''), c.referrer_host, c.referrer_url, c.referrer, c.country_code, c.region, c.device, COALESCE(l.redirect_code,302), c.created_at
 				FROM click_events c INNER JOIN short_links l ON l.id = c.link_id
 				WHERE l.owner_id = ?
 				ORDER BY c.created_at DESC LIMIT 30`, u.ID)
@@ -2814,12 +3219,12 @@ func NewRouter(d Deps) http.Handler {
 		recent := make([]map[string]any, 0)
 		if recentRows != nil {
 			for recentRows.Next() {
-				var cid, slug, dom, rHost, rURL, rChan, cc, reg, dev string
+				var cid, prefix, slug, dom, rHost, rURL, rChan, cc, reg, dev string
 				var redir int
 				var ts time.Time
-				if recentRows.Scan(&cid, &slug, &dom, &rHost, &rURL, &rChan, &cc, &reg, &dev, &redir, &ts) == nil {
+				if recentRows.Scan(&cid, &prefix, &slug, &dom, &rHost, &rURL, &rChan, &cc, &reg, &dev, &redir, &ts) == nil {
 					recent = append(recent, map[string]any{
-						"id": cid, "slug": slug, "domain": dom, "referrerHost": rHost, "referrerUrl": rURL,
+						"id": cid, "prefix": config.NormalizeShortLinkPrefix(prefix), "slug": slug, "domain": dom, "referrerHost": rHost, "referrerUrl": rURL,
 						"channel": rChan, "countryCode": cc, "region": reg, "device": dev, "redirectCode": redir,
 						"timestamp": ts.UTC().Format(time.RFC3339),
 					})
@@ -2940,6 +3345,8 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"issuerUrl":                    cfg.IssuerURL,
 				"adminPath":                    cfg.AdminPath,
+				"shortLinkPrefixes":            cfg.EffectiveShortLinkPrefixes(),
+				"defaultShortLinkPrefix":       cfg.EffectiveDefaultShortLinkPrefix(),
 				"allowRegistration":            cfg.AllowRegistration,
 				"requireEmailVerification":     true,
 				"smtpHost":                     cfg.EffectiveSMTPHost(),
@@ -2978,33 +3385,35 @@ func NewRouter(d Deps) http.Handler {
 			})
 		case http.MethodPatch:
 			var req struct {
-				AdminPath               *string `json:"adminPath"`
-				AllowRegistration       *bool   `json:"allowRegistration"`
-				SMTPHost                *string `json:"smtpHost"`
-				SMTPPort                *int    `json:"smtpPort"`
-				SMTPEncryption          *string `json:"smtpEncryption"`
-				SMTPUsername            *string `json:"smtpUsername"`
-				SMTPPassword            *string `json:"smtpPassword"`
-				SMTPFrom                *string `json:"smtpFrom"`
-				SMTPFromName            *string `json:"smtpFromName"`
-				RootRedirectEnabled     *bool   `json:"rootRedirectEnabled"`
-				RootRedirectURL         *string `json:"rootRedirectUrl"`
-				OAuthAutoRedirect       *bool   `json:"oauthAutoRedirect"`
-				OAuthLoginMode          *string `json:"oauthLoginMode"`
-				OAuthIssuerURL          *string `json:"oauthIssuerUrl"`
-				OAuthClientID           *string `json:"oauthClientId"`
-				OAuthClientSecret       *string `json:"oauthClientSecret"`
-				OAuthWebhookSecret      *string `json:"oauthWebhookSecret"`
-				OAuthRedirectURI        *string `json:"oauthRedirectUri"`
-				AntiBotMode             *string `json:"antiBotMode"`
-				TurnstileSiteKey        *string `json:"turnstileSiteKey"`
-				TurnstileSecretKey      *string `json:"turnstileSecretKey"`
-				LoginRateLimitMax       *int    `json:"loginRateLimitMax"`
-				LoginRateLimitWindowMin *int    `json:"loginRateLimitWindowMin"`
-				RedirectRateLimitPerMin *int    `json:"redirectRateLimitPerMin"`
-				AutoHealthCheckEnabled  *bool   `json:"autoHealthCheckEnabled"`
-				AutoCheckOnCreate       *bool   `json:"autoCheckOnCreate"`
-				HealthCheckTimeoutSec   *int    `json:"healthCheckTimeoutSec"`
+				AdminPath               *string   `json:"adminPath"`
+				ShortLinkPrefixes       *[]string `json:"shortLinkPrefixes"`
+				DefaultShortLinkPrefix  *string   `json:"defaultShortLinkPrefix"`
+				AllowRegistration       *bool     `json:"allowRegistration"`
+				SMTPHost                *string   `json:"smtpHost"`
+				SMTPPort                *int      `json:"smtpPort"`
+				SMTPEncryption          *string   `json:"smtpEncryption"`
+				SMTPUsername            *string   `json:"smtpUsername"`
+				SMTPPassword            *string   `json:"smtpPassword"`
+				SMTPFrom                *string   `json:"smtpFrom"`
+				SMTPFromName            *string   `json:"smtpFromName"`
+				RootRedirectEnabled     *bool     `json:"rootRedirectEnabled"`
+				RootRedirectURL         *string   `json:"rootRedirectUrl"`
+				OAuthAutoRedirect       *bool     `json:"oauthAutoRedirect"`
+				OAuthLoginMode          *string   `json:"oauthLoginMode"`
+				OAuthIssuerURL          *string   `json:"oauthIssuerUrl"`
+				OAuthClientID           *string   `json:"oauthClientId"`
+				OAuthClientSecret       *string   `json:"oauthClientSecret"`
+				OAuthWebhookSecret      *string   `json:"oauthWebhookSecret"`
+				OAuthRedirectURI        *string   `json:"oauthRedirectUri"`
+				AntiBotMode             *string   `json:"antiBotMode"`
+				TurnstileSiteKey        *string   `json:"turnstileSiteKey"`
+				TurnstileSecretKey      *string   `json:"turnstileSecretKey"`
+				LoginRateLimitMax       *int      `json:"loginRateLimitMax"`
+				LoginRateLimitWindowMin *int      `json:"loginRateLimitWindowMin"`
+				RedirectRateLimitPerMin *int      `json:"redirectRateLimitPerMin"`
+				AutoHealthCheckEnabled  *bool     `json:"autoHealthCheckEnabled"`
+				AutoCheckOnCreate       *bool     `json:"autoCheckOnCreate"`
+				HealthCheckTimeoutSec   *int      `json:"healthCheckTimeoutSec"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid settings payload"})
@@ -3012,6 +3421,8 @@ func NewRouter(d Deps) http.Handler {
 			}
 			cfg := d.Config.Get()
 			prevAdminPath := cfg.AdminPath
+			nextAdminPath := cfg.AdminPath
+			nextAdminSlug := strings.ToLower(strings.Trim(strings.TrimSpace(cfg.AdminPath), "/"))
 			cfg.RequireEmailVerification = true
 			if req.AdminPath != nil {
 				normalizedPath, cleanSlug, errMsg := normalizeAdminPath(*req.AdminPath)
@@ -3019,15 +3430,88 @@ func NewRouter(d Deps) http.Handler {
 					writeJSON(w, http.StatusBadRequest, map[string]string{"error": errMsg})
 					return
 				}
-				if d.Store.DB() != nil && !strings.EqualFold(normalizedPath, prevAdminPath) {
-					var conflictCount int
-					if err := d.Store.DB().QueryRow(`SELECT COUNT(1) FROM short_links WHERE LOWER(slug) = LOWER(?)`, cleanSlug).Scan(&conflictCount); err == nil && conflictCount > 0 {
-						writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("路径 %s 已被现有短链接占用，请先修改或删除该短链，或更换其他管理后台入口路径。", normalizedPath)})
+				nextAdminPath = normalizedPath
+				nextAdminSlug = strings.ToLower(cleanSlug)
+			}
+
+			nextPrefixes := cfg.EffectiveShortLinkPrefixes()
+			if req.ShortLinkPrefixes != nil {
+				normalizedList, pErr := config.NormalizeShortLinkPrefixList(*req.ShortLinkPrefixes, nextAdminPath)
+				if pErr != "" {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": pErr})
+					return
+				}
+				if d.Store.DB() != nil {
+					keepSet := make(map[string]bool, len(normalizedList))
+					for _, p := range normalizedList {
+						keepSet[p] = true
+					}
+					for _, existing := range cfg.EffectiveShortLinkPrefixes() {
+						if !keepSet[existing] {
+							var inUse int
+							if err := d.Store.DB().QueryRow(`SELECT COUNT(1) FROM short_links WHERE COALESCE(prefix, '') = ?`, existing).Scan(&inUse); err == nil && inUse > 0 {
+								writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("前缀 \"/%s\" 下仍有 %d 条短链接，请先迁移或删除后再移除该前缀。", existing, inUse)})
+								return
+							}
+						}
+					}
+				}
+				nextPrefixes = normalizedList
+			}
+
+			if req.AdminPath != nil && !strings.EqualFold(nextAdminPath, prevAdminPath) {
+				for _, p := range nextPrefixes {
+					if p == nextAdminSlug {
+						writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("路径 %s 与已启用的短链路由前缀 \"/%s\" 冲突，请更换管理后台入口路径。", nextAdminPath, p)})
 						return
 					}
 				}
-				cfg.AdminPath = normalizedPath
+				if d.Store.DB() != nil {
+					var conflictCount int
+					if err := d.Store.DB().QueryRow(`SELECT COUNT(1) FROM short_links WHERE COALESCE(prefix, '') = '' AND LOWER(slug) = LOWER(?)`, nextAdminSlug).Scan(&conflictCount); err == nil && conflictCount > 0 {
+						writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("路径 %s 已被现有根路径短链接占用，请先修改或删除该短链，或更换其他管理后台入口路径。", nextAdminPath)})
+						return
+					}
+				}
 			}
+
+			nextDefaultPrefix := cfg.EffectiveDefaultShortLinkPrefix()
+			if req.DefaultShortLinkPrefix != nil {
+				cand := config.NormalizeShortLinkPrefix(*req.DefaultShortLinkPrefix)
+				if cand != "" {
+					found := false
+					for _, p := range nextPrefixes {
+						if p == cand {
+							found = true
+							break
+						}
+					}
+					if !found {
+						writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("默认前缀 \"/%s\" 不在已启用的路由前缀列表中。", cand)})
+						return
+					}
+				}
+				nextDefaultPrefix = cand
+			} else if req.ShortLinkPrefixes != nil && nextDefaultPrefix != "" {
+				stillPresent := false
+				for _, p := range nextPrefixes {
+					if p == nextDefaultPrefix {
+						stillPresent = true
+						break
+					}
+				}
+				if !stillPresent {
+					if len(nextPrefixes) > 0 {
+						nextDefaultPrefix = nextPrefixes[0]
+					} else {
+						nextDefaultPrefix = ""
+					}
+				}
+			}
+
+			cfg.AdminPath = nextAdminPath
+			cfg.ShortLinkPrefixes = nextPrefixes
+			cfg.DefaultShortLinkPrefix = nextDefaultPrefix
 			if req.AllowRegistration != nil {
 				cfg.AllowRegistration = *req.AllowRegistration
 			}
@@ -3161,10 +3645,12 @@ func NewRouter(d Deps) http.Handler {
 			}
 			d.Audit.Record(u.Email, "update_settings", "/api/settings", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("Updated system/OAuth/Anti-Bot/HealthCheck/SMTP config (AdminPath=%s)", cfg.AdminPath))
 			writeJSON(w, http.StatusOK, map[string]any{
-				"ok":               true,
-				"adminPath":        cfg.AdminPath,
-				"antiBotMode":      cfg.AntiBot.Mode,
-				"turnstileSiteKey": cfg.EffectiveTurnstileSiteKey(),
+				"ok":                     true,
+				"adminPath":              cfg.AdminPath,
+				"shortLinkPrefixes":      cfg.EffectiveShortLinkPrefixes(),
+				"defaultShortLinkPrefix": cfg.EffectiveDefaultShortLinkPrefix(),
+				"antiBotMode":            cfg.AntiBot.Mode,
+				"turnstileSiteKey":       cfg.EffectiveTurnstileSiteKey(),
 			})
 		default:
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -3457,12 +3943,13 @@ func NewRouter(d Deps) http.Handler {
 			admin := isAdminRole(u.Role)
 			_ = ensureDefaultDomain(conn, d.Config.Get(), r)
 			rows, err := conn.QueryContext(r.Context(), `
-				SELECT d.id, d.host, d.is_default, d.root_redirect_enabled, d.root_redirect_url, d.allowed_tiers, d.dns_verified, d.created_at,
+				SELECT d.id, d.host, d.is_default, COALESCE(d.is_system, FALSE), COALESCE(d.enabled, TRUE), COALESCE(d.route_prefixes, 'get'),
+				       d.root_redirect_enabled, d.root_redirect_url, d.allowed_tiers, d.dns_verified, d.created_at,
 				       COUNT(l.id) AS link_count, COALESCE(SUM(l.clicks), 0) AS total_clicks
 				FROM domains d
 				LEFT JOIN short_links l ON l.domain = d.host
-				GROUP BY d.id, d.host, d.is_default, d.root_redirect_enabled, d.root_redirect_url, d.allowed_tiers, d.dns_verified, d.created_at
-				ORDER BY d.is_default DESC, d.created_at ASC`)
+				GROUP BY d.id, d.host, d.is_default, d.is_system, d.enabled, d.route_prefixes, d.root_redirect_enabled, d.root_redirect_url, d.allowed_tiers, d.dns_verified, d.created_at
+				ORDER BY d.is_system DESC, d.is_default DESC, d.created_at ASC`)
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 				return
@@ -3470,11 +3957,12 @@ func NewRouter(d Deps) http.Handler {
 			defer rows.Close()
 			list := make([]map[string]any, 0)
 			for rows.Next() {
-				var id, host, rootURL, tiersCSV string
-				var isDef, rootEn, dnsVer bool
+				var id, host, prefixesCSV, rootURL, tiersCSV string
+				var isDef, isSys, domEn, rootEn, dnsVer bool
 				var createdAt time.Time
 				var linkCount, totalClicks int64
-				if rows.Scan(&id, &host, &isDef, &rootEn, &rootURL, &tiersCSV, &dnsVer, &createdAt, &linkCount, &totalClicks) == nil {
+				if rows.Scan(&id, &host, &isDef, &isSys, &domEn, &prefixesCSV, &rootEn, &rootURL, &tiersCSV, &dnsVer, &createdAt, &linkCount, &totalClicks) == nil {
+					prefixes := parseDomainPrefixesCSV(prefixesCSV)
 					tiers := make([]string, 0)
 					allowedForUser := admin
 					for _, t := range strings.Split(tiersCSV, ",") {
@@ -3489,13 +3977,16 @@ func NewRouter(d Deps) http.Handler {
 						allowedForUser = true
 					}
 					if !admin {
-						if !allowedForUser {
+						if !domEn || !allowedForUser {
 							continue
 						}
 						list = append(list, map[string]any{
 							"id":           id,
 							"host":         host,
 							"isDefault":    isDef,
+							"isSystem":     isSys,
+							"enabled":      domEn,
+							"prefixes":     prefixes,
 							"allowedTiers": tiers,
 						})
 						continue
@@ -3504,6 +3995,9 @@ func NewRouter(d Deps) http.Handler {
 						"id":                  id,
 						"host":                host,
 						"isDefault":           isDef,
+						"isSystem":            isSys,
+						"enabled":             domEn,
+						"prefixes":            prefixes,
 						"rootRedirectEnabled": rootEn,
 						"rootRedirectUrl":     rootURL,
 						"allowedTiers":        tiers,
@@ -3530,11 +4024,13 @@ func NewRouter(d Deps) http.Handler {
 				return
 			}
 			var req struct {
-				Host                string   `json:"host"`
-				IsDefault           bool     `json:"isDefault"`
-				RootRedirectEnabled bool     `json:"rootRedirectEnabled"`
-				RootRedirectURL     string   `json:"rootRedirectUrl"`
-				AllowedTiers        []string `json:"allowedTiers"`
+				Host                string    `json:"host"`
+				IsDefault           bool      `json:"isDefault"`
+				Enabled             *bool     `json:"enabled"`
+				Prefixes            *[]string `json:"prefixes"`
+				RootRedirectEnabled bool      `json:"rootRedirectEnabled"`
+				RootRedirectURL     string    `json:"rootRedirectUrl"`
+				AllowedTiers        []string  `json:"allowedTiers"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid domain payload"})
@@ -3547,23 +4043,38 @@ func NewRouter(d Deps) http.Handler {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请输入合法域名（如 go.example.com）"})
 				return
 			}
+			cfg := d.Config.Get()
 			rootURL := strings.TrimSpace(req.RootRedirectURL)
 			if rootURL == "" {
-				rootURL = d.Config.Get().RootRedirectURL
+				rootURL = cfg.RootRedirectURL
 			}
 			if req.RootRedirectEnabled && !isSafeHTTPURL(rootURL) {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "根路径 301 目标地址必须是合法的 http/https URL"})
 				return
 			}
+			prefixes := []string{"get"}
+			if req.Prefixes != nil {
+				norm, pErr := config.NormalizeShortLinkPrefixList(*req.Prefixes, cfg.AdminPath)
+				if pErr != "" {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": pErr})
+					return
+				}
+				prefixes = norm
+			}
+			domEnabled := true
+			if req.Enabled != nil {
+				domEnabled = *req.Enabled
+			}
 			newID := "dom_" + auth.RandomToken(6)
 			tiersCSV := strings.Join(req.AllowedTiers, ",")
+			prefixesCSV := strings.Join(prefixes, ",")
 			err := d.Store.WithWriteLock(func(c *sql.DB) error {
 				if req.IsDefault {
 					_, _ = c.Exec(`UPDATE domains SET is_default = FALSE`)
 				}
 				_, e := c.Exec(
-					`INSERT INTO domains (id, host, is_default, root_redirect_enabled, root_redirect_url, allowed_tiers, dns_verified) VALUES (?, ?, ?, ?, ?, ?, TRUE)`,
-					newID, host, req.IsDefault, req.RootRedirectEnabled, rootURL, tiersCSV,
+					`INSERT INTO domains (id, host, is_default, is_system, enabled, route_prefixes, root_redirect_enabled, root_redirect_url, allowed_tiers, dns_verified) VALUES (?, ?, ?, FALSE, ?, ?, ?, ?, ?, TRUE)`,
+					newID, host, req.IsDefault, domEnabled, prefixesCSV, req.RootRedirectEnabled, rootURL, tiersCSV,
 				)
 				return e
 			})
@@ -3572,7 +4083,7 @@ func NewRouter(d Deps) http.Handler {
 				return
 			}
 			d.Audit.Record(u.Email, "domain.create", host, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Added custom domain")
-			writeJSON(w, http.StatusCreated, map[string]any{"id": newID, "host": host})
+			writeJSON(w, http.StatusCreated, map[string]any{"id": newID, "host": host, "enabled": domEnabled, "prefixes": prefixes})
 
 		default:
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -3592,12 +4103,12 @@ func NewRouter(d Deps) http.Handler {
 		conn := d.Store.DB()
 
 		var host string
-		var isDef, rootEn, dnsVer bool
-		var rootURL, tiersCSV string
+		var isDef, isSys, domEn, rootEn, dnsVer bool
+		var prefixesCSV, rootURL, tiersCSV string
 		err := conn.QueryRow(
-			`SELECT host, is_default, root_redirect_enabled, root_redirect_url, allowed_tiers, dns_verified FROM domains WHERE id = ?`,
+			`SELECT host, is_default, COALESCE(is_system, FALSE), COALESCE(enabled, TRUE), COALESCE(route_prefixes, 'get'), root_redirect_enabled, root_redirect_url, allowed_tiers, dns_verified FROM domains WHERE id = ?`,
 			id,
-		).Scan(&host, &isDef, &rootEn, &rootURL, &tiersCSV, &dnsVer)
+		).Scan(&host, &isDef, &isSys, &domEn, &prefixesCSV, &rootEn, &rootURL, &tiersCSV, &dnsVer)
 		if err == sql.ErrNoRows {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "domain not found"})
 			return
@@ -3605,8 +4116,11 @@ func NewRouter(d Deps) http.Handler {
 
 		switch r.Method {
 		case http.MethodPatch:
+			cfg := d.Config.Get()
 			var req struct {
 				IsDefault           *bool     `json:"isDefault"`
+				Enabled             *bool     `json:"enabled"`
+				Prefixes            *[]string `json:"prefixes"`
 				RootRedirectEnabled *bool     `json:"rootRedirectEnabled"`
 				RootRedirectURL     *string   `json:"rootRedirectUrl"`
 				AllowedTiers        *[]string `json:"allowedTiers"`
@@ -3618,6 +4132,34 @@ func NewRouter(d Deps) http.Handler {
 			}
 			if req.IsDefault != nil {
 				isDef = *req.IsDefault
+			}
+			if req.Enabled != nil {
+				domEn = *req.Enabled
+			}
+			if req.Prefixes != nil {
+				norm, pErr := config.NormalizeShortLinkPrefixList(*req.Prefixes, cfg.AdminPath)
+				if pErr != "" {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": pErr})
+					return
+				}
+				nextSet := map[string]struct{}{}
+				for _, p := range norm {
+					nextSet[p] = struct{}{}
+				}
+				for _, oldP := range parseDomainPrefixesCSV(prefixesCSV) {
+					if _, keep := nextSet[oldP]; keep {
+						continue
+					}
+					var usedCount int
+					_ = conn.QueryRow(`SELECT COUNT(1) FROM short_links WHERE domain = ? AND COALESCE(prefix, '') = ?`, host, oldP).Scan(&usedCount)
+					if usedCount > 0 {
+						writeJSON(w, http.StatusConflict, map[string]string{
+							"error": fmt.Sprintf("域名 \"%s\" 的路由前缀 \"/%s/\" 下仍有 %d 条短链，请先迁移或删除后再移除", host, oldP, usedCount),
+						})
+						return
+					}
+				}
+				prefixesCSV = strings.Join(norm, ",")
 			}
 			if req.RootRedirectEnabled != nil {
 				rootEn = *req.RootRedirectEnabled
@@ -3636,15 +4178,19 @@ func NewRouter(d Deps) http.Handler {
 					_, _ = c.Exec(`UPDATE domains SET is_default = FALSE`)
 				}
 				_, e := c.Exec(
-					`UPDATE domains SET is_default = ?, root_redirect_enabled = ?, root_redirect_url = ?, allowed_tiers = ?, dns_verified = ? WHERE id = ?`,
-					isDef, rootEn, rootURL, tiersCSV, dnsVer, id,
+					`UPDATE domains SET is_default = ?, enabled = ?, route_prefixes = ?, root_redirect_enabled = ?, root_redirect_url = ?, allowed_tiers = ?, dns_verified = ? WHERE id = ?`,
+					isDef, domEn, prefixesCSV, rootEn, rootURL, tiersCSV, dnsVer, id,
 				)
 				return e
 			})
 			d.Audit.Record(u.Email, "domain.update", host, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Updated domain settings")
-			writeJSON(w, http.StatusOK, map[string]any{"updated": true})
+			writeJSON(w, http.StatusOK, map[string]any{"updated": true, "enabled": domEn, "prefixes": parseDomainPrefixesCSV(prefixesCSV)})
 
 		case http.MethodDelete:
+			if isSys {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "网站域名禁止删除，如需停用请点击禁用"})
+				return
+			}
 			var totalDomains int
 			_ = conn.QueryRow(`SELECT COUNT(1) FROM domains`).Scan(&totalDomains)
 			if totalDomains <= 1 || isDef {
@@ -3667,6 +4213,13 @@ func NewRouter(d Deps) http.Handler {
 					"linkCount": boundLinks,
 				})
 				return
+			}
+			if migrateTo != "" {
+				targetEn, _, _ := loadDomainPolicy(conn, migrateTo, d.Config.Get().EffectiveShortLinkPrefixes())
+				if !targetEn {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不能迁移到已禁用的域名"})
+					return
+				}
 			}
 			_ = d.Store.WithWriteLock(func(c *sql.DB) error {
 				if migrateTo != "" {
@@ -4437,6 +4990,27 @@ func NewRouter(d Deps) http.Handler {
 		})
 	})
 
+	mux.HandleFunc("/api/backups", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		u, ok := requireSessionUser(w, r)
+		if !ok {
+			return
+		}
+		if !isAdminRole(u.Role) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin required"})
+			return
+		}
+		list, err := d.Store.ListBackups()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"backups": list})
+	})
+
 	mux.HandleFunc("/api/backups/run", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -4456,7 +5030,47 @@ func NewRouter(d Deps) http.Handler {
 			return
 		}
 		d.Audit.Record(u.Email, "db.backup_manual", filepath.Base(dest), clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Manual database backup completed")
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file": filepath.Base(dest)})
+		list, _ := d.Store.ListBackups()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file": filepath.Base(dest), "backups": list})
+	})
+
+	mux.HandleFunc("/api/backups/", func(w http.ResponseWriter, r *http.Request) {
+		u, ok := requireSessionUser(w, r)
+		if !ok {
+			return
+		}
+		if !isAdminRole(u.Role) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin required"})
+			return
+		}
+		rest := strings.TrimPrefix(r.URL.Path, "/api/backups/")
+		if strings.HasSuffix(rest, "/restore") && r.Method == http.MethodPost {
+			filename := strings.TrimSuffix(rest, "/restore")
+			safetyPath, err := d.Store.RestoreBackup(filename)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			d.Audit.Record(u.Email, "db.backup_restore", filepath.Base(filename), clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Restored snapshot; safety copy: "+filepath.Base(safetyPath))
+			list, _ := d.Store.ListBackups()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"restored":     true,
+				"safetyBackup": filepath.Base(safetyPath),
+				"backups":      list,
+			})
+			return
+		}
+		if r.Method == http.MethodDelete {
+			if err := d.Store.DeleteBackup(rest); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			d.Audit.Record(u.Email, "db.backup_delete", filepath.Base(rest), clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Deleted database backup snapshot")
+			list, _ := d.Store.ListBackups()
+			writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "backups": list})
+			return
+		}
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	})
 
 	mux.HandleFunc("/api/audit/rotate", func(w http.ResponseWriter, r *http.Request) {
@@ -4553,12 +5167,12 @@ func NewRouter(d Deps) http.Handler {
 		sb.WriteString(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">`)
 		sb.WriteString(`<url><loc>` + html.EscapeString(cfg.IssuerURL) + `/</loc></url>`)
 		if d.Store.DB() != nil {
-			if rows, err := d.Store.DB().Query(`SELECT domain, slug FROM short_links WHERE enabled = TRUE AND seo_indexable = TRUE ORDER BY created_at DESC LIMIT 1000`); err == nil {
+			if rows, err := d.Store.DB().Query(`SELECT domain, COALESCE(prefix, ''), slug FROM short_links WHERE enabled = TRUE AND seo_indexable = TRUE ORDER BY created_at DESC LIMIT 1000`); err == nil {
 				defer rows.Close()
 				for rows.Next() {
-					var dom, slug string
-					if rows.Scan(&dom, &slug) == nil {
-						sb.WriteString(`<url><loc>https://` + html.EscapeString(dom) + `/` + html.EscapeString(slug) + `</loc></url>`)
+					var dom, prefix, slug string
+					if rows.Scan(&dom, &prefix, &slug) == nil {
+						sb.WriteString(`<url><loc>https://` + html.EscapeString(dom) + `/` + html.EscapeString(config.FormatShortPath(prefix, slug)) + `</loc></url>`)
 					}
 				}
 			}
@@ -4657,25 +5271,65 @@ func NewRouter(d Deps) http.Handler {
 			return
 		}
 
-		// Resolve short link (prefer exact Host+slug match, fallback to slug match)
+		// Resolve short link using per-domain route prefixes (root /{slug} primary + configured /{prefix}/{slug})
 		if cfg.Initialized && d.Store.DB() != nil {
-			var linkID, targetURL, title, dom, pwdHash, healthStatus, healthErr string
-			var redirectCode, cacheTTL int
-			var clicks int64
-			var maxClicks sql.NullInt64
-			var enabled bool
-			var expiresAt, healthCheckedAt sql.NullTime
-			err := d.Store.DB().QueryRow(
-				`SELECT id, domain, target_url, title, redirect_code, cache_ttl_seconds, password_hash, enabled, expires_at, max_clicks, clicks, COALESCE(health_status, 'unknown'), COALESCE(health_error, ''), health_checked_at FROM short_links WHERE domain = ? AND slug = ? LIMIT 1`,
-				reqHost, clean,
-			).Scan(&linkID, &dom, &targetURL, &title, &redirectCode, &cacheTTL, &pwdHash, &enabled, &expiresAt, &maxClicks, &clicks, &healthStatus, &healthErr, &healthCheckedAt)
-			if err == sql.ErrNoRows {
-				err = d.Store.DB().QueryRow(
-					`SELECT id, domain, target_url, title, redirect_code, cache_ttl_seconds, password_hash, enabled, expires_at, max_clicks, clicks, COALESCE(health_status, 'unknown'), COALESCE(health_error, ''), health_checked_at FROM short_links WHERE slug = ? LIMIT 1`,
-					clean,
-				).Scan(&linkID, &dom, &targetURL, &title, &redirectCode, &cacheTTL, &pwdHash, &enabled, &expiresAt, &maxClicks, &clicks, &healthStatus, &healthErr, &healthCheckedAt)
-			}
-			if err == nil {
+			reqEnabled, _, reqPrefixes := loadDomainPolicy(d.Store.DB(), reqHost, cfg.EffectiveShortLinkPrefixes())
+			allPrefixes := loadAllActivePrefixes(d.Store.DB(), cfg)
+			prefix, slugPart, okPath := config.ParseShortLinkPath(clean, allPrefixes)
+			if okPath {
+				if !reqEnabled && clean != "" {
+					renderLinkStatusPage(w, http.StatusServiceUnavailable, "该域名短链解析已禁用", fmt.Sprintf("管理员已禁用域名 %s 的短链跳转服务。", reqHost))
+					return
+				}
+				negKey := "neg:" + reqHost + ":" + prefix + ":" + strings.ToLower(slugPart)
+				negHit := false
+				if d.Cache != nil {
+					if _, found := d.Cache.Get(r.Context(), negKey); found {
+						negHit = true
+					}
+				}
+				var linkID, targetURL, title, dom, pwdHash, healthStatus, healthErr string
+				var redirectCode, cacheTTL int
+				var clicks int64
+				var maxClicks sql.NullInt64
+				var enabled bool
+				var expiresAt, healthCheckedAt sql.NullTime
+				err := sql.ErrNoRows
+				if !negHit {
+					err = d.Store.DB().QueryRow(
+						`SELECT id, domain, target_url, title, redirect_code, cache_ttl_seconds, password_hash, enabled, expires_at, max_clicks, clicks, COALESCE(health_status, 'unknown'), COALESCE(health_error, ''), health_checked_at FROM short_links WHERE domain = ? AND COALESCE(prefix, '') = ? AND slug = ? LIMIT 1`,
+						reqHost, prefix, slugPart,
+					).Scan(&linkID, &dom, &targetURL, &title, &redirectCode, &cacheTTL, &pwdHash, &enabled, &expiresAt, &maxClicks, &clicks, &healthStatus, &healthErr, &healthCheckedAt)
+					if err == sql.ErrNoRows {
+						err = d.Store.DB().QueryRow(
+							`SELECT id, domain, target_url, title, redirect_code, cache_ttl_seconds, password_hash, enabled, expires_at, max_clicks, clicks, COALESCE(health_status, 'unknown'), COALESCE(health_error, ''), health_checked_at FROM short_links WHERE COALESCE(prefix, '') = ? AND slug = ? LIMIT 1`,
+							prefix, slugPart,
+						).Scan(&linkID, &dom, &targetURL, &title, &redirectCode, &cacheTTL, &pwdHash, &enabled, &expiresAt, &maxClicks, &clicks, &healthStatus, &healthErr, &healthCheckedAt)
+					}
+					if err == sql.ErrNoRows && d.Cache != nil {
+						_ = d.Cache.Set(r.Context(), negKey, "1", 45*time.Second)
+					}
+				}
+				if err == nil {
+					domEnabled, _, domPrefixes := loadDomainPolicy(d.Store.DB(), dom, reqPrefixes)
+					if !domEnabled {
+						renderLinkStatusPage(w, http.StatusServiceUnavailable, "该域名短链解析已禁用", fmt.Sprintf("管理员已禁用域名 %s 的短链跳转服务。", dom))
+						return
+					}
+					if prefix != "" {
+						prefixOK := false
+						for _, dp := range domPrefixes {
+							if dp == prefix {
+								prefixOK = true
+								break
+							}
+						}
+						if !prefixOK {
+							http.NotFound(w, r)
+							return
+						}
+					}
+					formattedPath := config.FormatShortPath(prefix, slugPart)
 				ip := clientIP(r)
 				if !d.Auth.AllowRedirect(ip, cfg.AntiBot.RedirectRatePerMin) {
 					w.Header().Set("Retry-After", "60")
@@ -4748,7 +5402,7 @@ func NewRouter(d Deps) http.Handler {
 					w.Header().Set("X-Wimotek-Mode", "invalid-url-interstitial")
 					w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 					w.WriteHeader(http.StatusServiceUnavailable)
-					shortURL := "/" + clean
+					shortURL := "/" + formattedPath
 					_, _ = w.Write([]byte(renderInvalidInterstitialHTML(cfg.InvalidInterstitial, title, targetURL, shortURL, healthErr, checkedAtStr)))
 					return
 				}
@@ -4760,7 +5414,7 @@ func NewRouter(d Deps) http.Handler {
 					w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 					w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src https: data:; base-uri 'none'; frame-ancestors 'none'")
 					w.WriteHeader(http.StatusOK)
-					shortURL := "https://" + dom + "/" + clean
+					shortURL := "https://" + dom + "/" + formattedPath
 					_, _ = w.Write([]byte(renderInterstitialHTML(cfg.Interstitial, title, targetURL, shortURL)))
 					return
 				}
@@ -4780,6 +5434,7 @@ func NewRouter(d Deps) http.Handler {
 				w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 				http.Redirect(w, r, targetURL, http.StatusFound)
 				return
+				}
 			}
 		}
 
@@ -5045,12 +5700,7 @@ func clientIP(r *http.Request) string {
 }
 
 func isReservedSlug(slug string) bool {
-	switch strings.ToLower(slug) {
-	case "api", "mcp", "login", "logout", "logged-out", "callback", "auth", "health", "sitemap.xml", "webhooks":
-		return true
-	default:
-		return false
-	}
+	return config.IsReservedRouteSegment(slug)
 }
 
 func normalizeTTL(sec int) int {

@@ -82,6 +82,7 @@ export function ApiMcpPanel({
 
   const [copied, setCopied] = useState('');
   const [mcpTool, setMcpTool] = useState<'tools/list' | 'list_urls' | 'create_short_url'>('tools/list');
+  const [mcpPrefix, setMcpPrefix] = useState('');
   const [mcpTarget, setMcpTarget] = useState('https://wimotek.com/docs/mcp');
   const [mcpOutput, setMcpOutput] = useState('');
   const [testing, setTesting] = useState(false);
@@ -254,7 +255,10 @@ export function ApiMcpPanel({
               jsonrpc: '2.0',
               id: 3,
               method: 'tools/call',
-              params: { name: 'create_short_url', arguments: { target_url: mcpTarget, title: 'Created via MCP Test' } },
+              params: {
+                name: 'create_short_url',
+                arguments: { prefix: mcpPrefix.trim(), target_url: mcpTarget, title: 'Created via MCP Test' },
+              },
             };
       const res = await fetch('/api/mcp/test', {
         method: 'POST',
@@ -507,12 +511,21 @@ export function ApiMcpPanel({
             </button>
           </div>
           {mcpTool === 'create_short_url' && (
-            <input
-              value={mcpTarget}
-              onChange={(e) => setMcpTarget(e.target.value)}
-              placeholder="目标 URL"
-              className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-mono"
-            />
+            <div className="flex gap-2">
+              <input
+                value={mcpPrefix}
+                onChange={(e) => setMcpPrefix(e.target.value)}
+                placeholder="前缀如 get (留空根路径)"
+                aria-label="MCP 短链路由前缀"
+                className="w-36 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-mono"
+              />
+              <input
+                value={mcpTarget}
+                onChange={(e) => setMcpTarget(e.target.value)}
+                placeholder="目标 URL"
+                className="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-mono"
+              />
+            </div>
           )}
           <pre className="p-3 rounded-lg bg-slate-950 text-emerald-300 font-mono text-[11px] min-h-[150px] max-h-[260px] overflow-auto">
             {mcpOutput || '// 点击“运行 MCP 测试”查看真实 JSON-RPC 2.0 响应'}

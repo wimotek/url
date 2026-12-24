@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -32,6 +32,7 @@ export interface ProductionLinkGroup {
 
 export interface ProductionShortLink {
   id: string;
+  prefix?: string;
   slug: string;
   domain: string;
   targetUrl: string;
@@ -76,6 +77,7 @@ export interface ProductionReferrerSite {
 
 export interface ProductionClickLog {
   id: string;
+  prefix?: string;
   slug?: string;
   domain?: string;
   referrerHost: string;
@@ -93,9 +95,26 @@ interface LinksPanelProps {
   groups: ProductionLinkGroup[];
   domains: ProductionDomain[];
   issuerUrl?: string;
+  shortLinkPrefixes?: string[];
+  defaultShortLinkPrefix?: string;
   currentUserQuota: ProductionUserQuota | null;
   isAdmin: boolean;
   onRefresh: () => Promise<void>;
+}
+
+function normalizePrefix(raw: string | undefined | null): string {
+  return (raw || '').trim().replace(/^\/+|\/+$/g, '').toLowerCase();
+}
+
+function formatShortPath(prefix: string | undefined | null, slug: string): string {
+  const p = normalizePrefix(prefix);
+  const s = (slug || '').trim().replace(/^\/+|\/+$/g, '');
+  return p ? `${p}/${s}` : s;
+}
+
+function formatShortUrl(domain: string, prefix: string | undefined | null, slug: string): string {
+  const host = (domain || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/g, '');
+  return `https://${host}/${formatShortPath(prefix, slug)}`;
 }
 
 function extractHost(raw: string | undefined): string {
@@ -142,9 +161,11 @@ function scoreShortLinkSearch(link: ProductionShortLink, rawSearch: string): num
   const tokens = q.split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return 1;
 
+  const prefixLower = normalizePrefix(link.prefix);
   const slugLower = (link.slug || '').toLowerCase();
+  const shortPathLower = prefixLower ? `${prefixLower}/${slugLower}` : slugLower;
   const domainLower = (link.domain || '').toLowerCase();
-  const fullShortLower = domainLower ? `${domainLower}/${slugLower}` : slugLower;
+  const fullShortLower = domainLower ? `${domainLower}/${shortPathLower}` : shortPathLower;
   const rawTargetLower = (link.targetUrl || '').toLowerCase();
   const cleanTargetLower = rawTargetLower.replace(/^https?:\/\//i, '').replace(/^www\./i, '');
   const titleLower = (link.title || '').toLowerCase();
@@ -161,11 +182,11 @@ function scoreShortLinkSearch(link: ProductionShortLink, rawSearch: string): num
     const isSingleAscii = cleanTok.length === 1 && /^[a-z0-9]$/i.test(cleanTok);
     let tokenScore = 0;
 
-    if (slugLower === cleanTok) {
+    if (shortPathLower === cleanTok || slugLower === cleanTok) {
       tokenScore = Math.max(tokenScore, 1000);
-    } else if (slugLower.startsWith(cleanTok)) {
+    } else if (shortPathLower.startsWith(cleanTok) || slugLower.startsWith(cleanTok)) {
       tokenScore = Math.max(tokenScore, 820);
-    } else if (slugLower.includes(cleanTok)) {
+    } else if (shortPathLower.includes(cleanTok) || slugLower.includes(cleanTok)) {
       tokenScore = Math.max(tokenScore, 640);
     }
 
@@ -249,6 +270,8 @@ export function LinksPanel({
   groups,
   domains,
   issuerUrl,
+  shortLinkPrefixes,
+  defaultShortLinkPrefix,
   currentUserQuota,
   isAdmin,
   onRefresh,
@@ -270,6 +293,7 @@ export function LinksPanel({
     const seen = new Set<string>();
     const list: ProductionDomain[] = [];
     for (const d of domains) {
+      if (d.enabled === false) continue;
       const host = (d.host || '').trim();
       if (!host) continue;
       const key = host.toLowerCase();
@@ -294,9 +318,20 @@ export function LinksPanel({
     return list;
   }, [domains, projectDomain]);
 
-  const defaultDomain = projectDomain;
+  const activePrefixes = useMemo(() => {
+    if (shortLinkPrefixes === undefined) return ['get'];
+    return Array.from(new Set(shortLinkPrefixes.map(normalizePrefix).filter(Boolean)));
+  }, [shortLinkPrefixes]);
+  const effectiveDefaultPrefix = useMemo(() => {
+    if (defaultShortLinkPrefix === undefined) return '';
+    const norm = normalizePrefix(defaultShortLinkPrefix);
+    return norm === '' || activePrefixes.includes(norm) ? norm : '';
+  }, [defaultShortLinkPrefix, activePrefixes]);
+
+  const defaultDomain = selectableDomains[0]?.host || projectDomain;
   const [targetUrl, setTargetUrl] = useState('');
   const [domain, setDomain] = useState(defaultDomain);
+  const [prefix, setPrefix] = useState(effectiveDefaultPrefix);
   const [slug, setSlug] = useState('');
   const [groupId, setGroupId] = useState('');
   const [title, setTitle] = useState('');
@@ -309,6 +344,18 @@ export function LinksPanel({
   const [maxClicks, setMaxClicks] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [creating, setCreating] = useState(false);
+
+  const selectedDomainPrefixes = useMemo(() => {
+    const domObj = selectableDomains.find((d) => d.host === domain);
+    if (domObj && Array.isArray(domObj.prefixes)) {
+      return Array.from(new Set(domObj.prefixes.map(normalizePrefix).filter(Boolean)));
+    }
+    return activePrefixes;
+  }, [selectableDomains, domain, activePrefixes]);
+
+  useEffect(() => {
+    setPrefix((cur) => (cur === '' || selectedDomainPrefixes.includes(cur) ? cur : ''));
+  }, [selectedDomainPrefixes]);
 
   // Feedback & busy states (floating toast popups to avoid layout shift)
   const setFeedback = useToastSetter('success');
@@ -323,6 +370,7 @@ export function LinksPanel({
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'protected' | 'expiring' | 'invalid'>('all');
   const [groupFilter, setGroupFilter] = useState('all');
   const [domainFilter, setDomainFilter] = useState('all');
+  const [prefixFilter, setPrefixFilter] = useState('all');
   const [seoFilter, setSeoFilter] = useState<'all' | 'indexable' | 'noindex'>('all');
   const [redirectFilter, setRedirectFilter] = useState<'all' | '301' | '302' | '307'>('all');
   const [ownerFilter, setOwnerFilter] = useState('all');
@@ -345,6 +393,7 @@ export function LinksPanel({
   const [editLink, setEditLink] = useState<ProductionShortLink | null>(null);
   const [editTarget, setEditTarget] = useState('');
   const [editDomain, setEditDomain] = useState('');
+  const [editPrefix, setEditPrefix] = useState('');
   const [editGroupId, setEditGroupId] = useState('');
   const [editTitle, setEditTitle] = useState('');
   const [editSeoDesc, setEditSeoDesc] = useState('');
@@ -416,6 +465,9 @@ export function LinksPanel({
       if (groupFilter !== 'all' && groupFilter !== 'ungrouped' && link.groupId !== groupFilter) continue;
 
       if (domainFilter !== 'all' && link.domain !== domainFilter) continue;
+      const linkPrefix = normalizePrefix(link.prefix);
+      if (prefixFilter === 'root' && linkPrefix !== '') continue;
+      if (prefixFilter !== 'all' && prefixFilter !== 'root' && linkPrefix !== normalizePrefix(prefixFilter)) continue;
       if (seoFilter === 'indexable' && !link.seoIndexable) continue;
       if (seoFilter === 'noindex' && link.seoIndexable) continue;
       if (redirectFilter !== 'all' && String(link.redirectCode) !== redirectFilter) continue;
@@ -427,13 +479,14 @@ export function LinksPanel({
       scored.sort((a, b) => b.score - a.score || a.index - b.index);
     }
     return scored.map((entry) => entry.link);
-  }, [links, searchQuery, statusFilter, groupFilter, domainFilter, seoFilter, redirectFilter, ownerFilter]);
+  }, [links, searchQuery, statusFilter, groupFilter, domainFilter, prefixFilter, seoFilter, redirectFilter, ownerFilter]);
 
   const hasActiveFilters =
     Boolean(searchQuery.trim()) ||
     statusFilter !== 'all' ||
     groupFilter !== 'all' ||
     domainFilter !== 'all' ||
+    prefixFilter !== 'all' ||
     seoFilter !== 'all' ||
     redirectFilter !== 'all' ||
     ownerFilter !== 'all';
@@ -443,6 +496,7 @@ export function LinksPanel({
     setStatusFilter('all');
     setGroupFilter('all');
     setDomainFilter('all');
+    setPrefixFilter('all');
     setSeoFilter('all');
     setRedirectFilter('all');
     setOwnerFilter('all');
@@ -473,6 +527,7 @@ export function LinksPanel({
         body: JSON.stringify({
           targetUrl: targetUrl.trim(),
           domain: effectiveDomain,
+          prefix,
           slug: slug.trim(),
           groupId: groupId || null,
           title: title.trim(),
@@ -490,6 +545,7 @@ export function LinksPanel({
         setErrorMsg(body.error || '创建短链失败');
         return;
       }
+      const createdPath = formatShortPath(body.prefix ?? prefix, body.slug || '');
       setTargetUrl('');
       setSlug('');
       setTitle('');
@@ -497,7 +553,7 @@ export function LinksPanel({
       setPassword('');
       setExpiresAt('');
       setMaxClicks('');
-      setFeedback(`已创建短链 ${effectiveDomain}/${body.slug} (HTTP ${body.redirectCode})，后台正在自动检测目标网址有效性。`);
+      setFeedback(`已创建短链 ${effectiveDomain}/${createdPath} (HTTP ${body.redirectCode})，后台正在自动检测目标网址有效性。`);
       await onRefresh();
     } catch {
       setErrorMsg('网络异常，创建短链失败');
@@ -590,10 +646,11 @@ export function LinksPanel({
         return;
       }
       const probe = body.probe;
+      const pathLabel = formatShortPath(link.prefix, link.slug);
       if (probe?.status === 'healthy') {
-        setFeedback(`/${link.slug} 检测正常：HTTP ${probe.httpCode} (${probe.latencyMs}ms)`);
+        setFeedback(`/${pathLabel} 检测正常：HTTP ${probe.httpCode} (${probe.latencyMs}ms)`);
       } else {
-        setErrorMsg(`/${link.slug} 已标记为无效网址：${probe?.error || '无法访问'}（访问时将自动展示待恢复提示页）`);
+        setErrorMsg(`/${pathLabel} 已标记为无效网址：${probe?.error || '无法访问'}（访问时将自动展示待恢复提示页）`);
       }
       await onRefresh();
     } finally {
@@ -663,7 +720,8 @@ export function LinksPanel({
         body: JSON.stringify({ isSystemProtected: nextLocked }),
       });
       if (res.ok) {
-        setFeedback(nextLocked ? `已锁定 /${link.slug}（防误删保护已开启）` : `已解锁 /${link.slug}`);
+        const pathLabel = formatShortPath(link.prefix, link.slug);
+        setFeedback(nextLocked ? `已锁定 /${pathLabel}（防误删保护已开启）` : `已解锁 /${pathLabel}`);
         await onRefresh();
       } else {
         const b = await res.json().catch(() => ({}));
@@ -683,7 +741,7 @@ export function LinksPanel({
       const res = await fetch(`/api/links/${link.id}`, { method: 'DELETE', credentials: 'include' });
       if (res.ok || res.status === 404) {
         setSelectedIds((prev) => prev.filter((id) => id !== link.id));
-        setFeedback(`已删除短链 /${link.slug}`);
+        setFeedback(`已删除短链 /${formatShortPath(link.prefix, link.slug)}`);
         await onRefresh();
       } else {
         const b = await res.json().catch(() => ({}));
@@ -698,6 +756,7 @@ export function LinksPanel({
     setEditLink(link);
     setEditTarget(link.targetUrl);
     setEditDomain((link.domain || '').trim() || projectDomain);
+    setEditPrefix(normalizePrefix(link.prefix));
     setEditGroupId(link.groupId || '');
     setEditTitle(link.title || '');
     setEditSeoDesc(link.seoDescription || '');
@@ -721,6 +780,7 @@ export function LinksPanel({
       const payload: Record<string, unknown> = {
         targetUrl: editTarget.trim(),
         domain: (editDomain || projectDomain).trim(),
+        prefix: normalizePrefix(editPrefix),
         groupId: editGroupId || null,
         title: editTitle.trim(),
         seoDescription: editSeoDesc.trim(),
@@ -750,7 +810,7 @@ export function LinksPanel({
         setErrorMsg(body.error || '更新失败');
         return;
       }
-      setFeedback(`已更新短链 /${editLink.slug}`);
+      setFeedback(`已更新短链 /${formatShortPath(editPrefix, editLink.slug)}`);
       setEditLink(null);
       await onRefresh();
     } finally {
@@ -806,7 +866,7 @@ export function LinksPanel({
             value={targetUrl}
             onChange={(e) => setTargetUrl(e.target.value)}
             placeholder="输入目标长网址，例如 https://wimotek.com/docs/mcp"
-            className="md:col-span-4 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-sm"
+            className="md:col-span-3 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-sm"
           />
           <select
             value={effectiveDomain}
@@ -820,12 +880,28 @@ export function LinksPanel({
               </option>
             ))}
           </select>
-          <input
-            value={slug}
-            onChange={(e) => setSlug(e.target.value)}
-            placeholder="自定义短码（留空自动）"
-            className="md:col-span-2 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-mono"
-          />
+          <div className="md:col-span-3 flex rounded-lg border border-slate-300 dark:border-slate-700 overflow-hidden bg-white dark:bg-slate-950">
+            <select
+              value={prefix}
+              onChange={(e) => setPrefix(e.target.value)}
+              aria-label="选择路由前缀"
+              title="路由前缀命名空间（默认根路径）"
+              className="px-2 py-2 bg-slate-50 dark:bg-slate-900 border-r border-slate-300 dark:border-slate-700 font-mono text-slate-700 dark:text-slate-200 focus:outline-none"
+            >
+              <option value="">/ (根路径)</option>
+              {selectedDomainPrefixes.map((p) => (
+                <option key={p} value={p}>
+                  /{p}/
+                </option>
+              ))}
+            </select>
+            <input
+              value={slug}
+              onChange={(e) => setSlug(e.target.value)}
+              placeholder="自定义短码（留空自动）"
+              className="flex-1 min-w-0 px-2.5 py-2 bg-transparent font-mono focus:outline-none"
+            />
+          </div>
           <select
             value={groupId}
             onChange={(e) => setGroupId(e.target.value)}
@@ -996,7 +1072,7 @@ export function LinksPanel({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-2.5">
           <div className="relative lg:col-span-2">
             <Search
               className={`w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 ${
@@ -1066,6 +1142,21 @@ export function LinksPanel({
                 {d.host}
               </option>
             ))}
+          </select>
+
+          <select
+            value={prefixFilter}
+            onChange={(e) => setPrefixFilter(e.target.value)}
+            aria-label="按路由前缀筛选"
+            className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+          >
+            <option value="all">全部前缀</option>
+            {activePrefixes.map((p) => (
+              <option key={p} value={p}>
+                /{p}/*
+              </option>
+            ))}
+            <option value="root">根路径 /*</option>
           </select>
 
           <select
@@ -1321,8 +1412,8 @@ export function LinksPanel({
                   </td>
                   <td className="py-3 px-3 align-top whitespace-nowrap">
                     <div className="flex items-center gap-1.5 font-mono font-semibold text-blue-600 dark:text-blue-400">
-                      <a href={`/${l.slug}`} target="_blank" rel="noopener noreferrer" className="hover:underline">
-                        {l.domain}/{renderHighlightedText(l.slug, searchQuery)}
+                      <a href={`/${formatShortPath(l.prefix, l.slug)}`} target="_blank" rel="noopener noreferrer" className="hover:underline">
+                        {l.domain}/{renderHighlightedText(formatShortPath(l.prefix, l.slug), searchQuery)}
                       </a>
                       {l.hasPassword && (
                         <span title="密码保护" className="text-slate-500">
@@ -1337,7 +1428,7 @@ export function LinksPanel({
                       <button
                         type="button"
                         onClick={() => {
-                          navigator.clipboard?.writeText(`https://${l.domain}/${l.slug}`).catch(() => {});
+                          navigator.clipboard?.writeText(formatShortUrl(l.domain, l.prefix, l.slug)).catch(() => {});
                           setCopiedId(l.id);
                           setTimeout(() => setCopiedId(null), 1500);
                         }}
@@ -1579,7 +1670,7 @@ export function LinksPanel({
           >
             <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <div className="font-semibold text-sm font-mono">
-                编辑短链 · {editLink.domain}/{editLink.slug}
+                编辑短链 · {editLink.domain}/{formatShortPath(editPrefix, editLink.slug)}
               </div>
               <button type="button" onClick={() => setEditLink(null)} className="text-slate-400 hover:text-slate-700">
                 <X className="w-4 h-4" />
@@ -1597,7 +1688,7 @@ export function LinksPanel({
                 />
               </label>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <label className="space-y-1">
                   <span className="text-slate-500">所属域名</span>
                   <select
@@ -1608,6 +1699,27 @@ export function LinksPanel({
                     {editDomainOptions.map((d) => (
                       <option key={d.id} value={d.host}>
                         {d.host}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-slate-500">路由前缀</span>
+                  <select
+                    value={editPrefix}
+                    onChange={(e) => setEditPrefix(e.target.value)}
+                    className="w-full px-2.5 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  >
+                    <option value="">/ (根路径 · 默认)</option>
+                    {Array.from(
+                      new Set([
+                        ...((domains.find((d) => d.host === editDomain)?.prefixes) ?? activePrefixes),
+                        ...(normalizePrefix(editLink.prefix) ? [normalizePrefix(editLink.prefix)] : []),
+                      ])
+                    ).map((p) => (
+                      <option key={p} value={p}>
+                        /{p}/
                       </option>
                     ))}
                   </select>
@@ -1771,7 +1883,7 @@ export function LinksPanel({
           <div className="w-full max-w-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] overflow-hidden max-h-[85vh] flex flex-col">
             <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <div className="font-semibold text-sm font-mono">
-                短链来源网站统计 · {statsModal.link.domain}/{statsModal.link.slug}
+                短链来源网站统计 · {statsModal.link.domain}/{formatShortPath(statsModal.link.prefix, statsModal.link.slug)}
               </div>
               <button type="button" onClick={() => setStatsModal(null)} className="text-slate-400 hover:text-slate-700">
                 <X className="w-4 h-4" />

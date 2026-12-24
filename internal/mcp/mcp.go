@@ -187,6 +187,7 @@ func (s *Server) ServeWithPrincipal(w http.ResponseWriter, r *http.Request, preA
 							"type": "object",
 							"properties": map[string]any{
 								"target_url": map[string]string{"type": "string"},
+								"prefix":     map[string]string{"type": "string", "description": "Optional route prefix (e.g. get). Empty string creates a root link."},
 								"slug":       map[string]string{"type": "string"},
 								"domain":     map[string]string{"type": "string"},
 								"title":      map[string]string{"type": "string"},
@@ -201,11 +202,14 @@ func (s *Server) ServeWithPrincipal(w http.ResponseWriter, r *http.Request, preA
 					},
 					{
 						"name":        "get_url_stats",
-						"description": "Fetch click analytics for a slug owned by the authenticated user",
+						"description": "Fetch click analytics for a prefix/slug or slug owned by the authenticated user",
 						"inputSchema": map[string]any{
-							"type":       "object",
-							"properties": map[string]any{"slug": map[string]string{"type": "string"}},
-							"required":   []string{"slug"},
+							"type": "object",
+							"properties": map[string]any{
+								"prefix": map[string]string{"type": "string"},
+								"slug":   map[string]string{"type": "string"},
+							},
+							"required": []string{"slug"},
 						},
 					},
 				},
@@ -296,12 +300,69 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 			})
 			return
 		}
+		activePrefixes := []string{"get"}
+		defaultPrefix := "get"
+		adminPath := "/admin"
+		if s.cfg != nil {
+			cfgVal := s.cfg.Get()
+			activePrefixes = cfgVal.EffectiveShortLinkPrefixes()
+			defaultPrefix = cfgVal.EffectiveDefaultShortLinkPrefix()
+			adminPath = cfgVal.AdminPath
+		}
+		prefix := defaultPrefix
+		if rawPrefixVal, exists := call.Arguments["prefix"]; exists {
+			rawPrefixStr, _ := rawPrefixVal.(string)
+			validatedPrefix, errMsg := config.ValidateShortLinkPrefix(rawPrefixStr, adminPath)
+			if errMsg != "" {
+				writeJSON(w, http.StatusOK, rpcResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error:   map[string]any{"code": -32602, "message": errMsg},
+				})
+				return
+			}
+			prefix = validatedPrefix
+		}
+		if prefix != "" {
+			enabled := false
+			for _, ap := range activePrefixes {
+				if ap == prefix {
+					enabled = true
+					break
+				}
+			}
+			if !enabled {
+				writeJSON(w, http.StatusOK, rpcResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error:   map[string]any{"code": -32602, "message": "Prefix \"/" + prefix + "\" is not enabled"},
+				})
+				return
+			}
+		}
+
 		slug, _ := call.Arguments["slug"].(string)
 		slug = strings.Trim(strings.TrimSpace(slug), "/")
 		if slug == "" {
 			b := make([]byte, 3)
 			_, _ = rand.Read(b)
 			slug = hex.EncodeToString(b)
+		}
+		if !config.IsValidShortLinkSlug(slug) {
+			writeJSON(w, http.StatusOK, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   map[string]any{"code": -32602, "message": "Invalid slug format"},
+			})
+			return
+		}
+		if prefix == "" && (config.IsReservedRouteSegment(slug) || strings.EqualFold("/"+slug, adminPath)) {
+			writeJSON(w, http.StatusOK, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   map[string]any{"code": -32602, "message": "slug conflicts with a reserved system route"},
+			})
+			return
 		}
 		dom, _ := call.Arguments["domain"].(string)
 		dom = strings.TrimSpace(dom)
@@ -340,8 +401,8 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 
 		err = s.store.WithWriteLock(func(c *sql.DB) error {
 			_, err := c.Exec(
-				`INSERT INTO short_links (id, slug, domain, target_url, title, seo_description, redirect_code, owner_id) VALUES (?, ?, ?, ?, ?, '', 302, ?)`,
-				id, slug, dom, u.String(), title, principal.UserID,
+				`INSERT INTO short_links (id, prefix, slug, domain, target_url, title, seo_description, redirect_code, owner_id) VALUES (?, ?, ?, ?, ?, ?, '', 302, ?)`,
+				id, prefix, slug, dom, u.String(), title, principal.UserID,
 			)
 			return err
 		})
@@ -353,13 +414,19 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 			})
 			return
 		}
-		s.audit.Record(principal.Actor, "mcp.create_short_url", "/"+slug, r.RemoteAddr, "API", "success", u.String())
+		shortPath := config.FormatShortPath(prefix, slug)
+		if s.cache != nil {
+			_ = s.cache.Delete(r.Context(), "neg:"+strings.ToLower(dom)+":"+prefix+":"+strings.ToLower(slug))
+			_ = s.cache.Delete(r.Context(), "slug:"+strings.ToLower(dom)+":"+prefix+":"+strings.ToLower(slug))
+		}
+		s.audit.Record(principal.Actor, "mcp.create_short_url", "/"+shortPath, r.RemoteAddr, "API", "success", u.String())
 		resJSON, _ := json.Marshal(map[string]any{
 			"id":         id,
 			"owner_id":   principal.UserID,
 			"domain":     dom,
+			"prefix":     prefix,
 			"slug":       slug,
-			"short_url":  "https://" + dom + "/" + slug,
+			"short_url":  "https://" + dom + "/" + shortPath,
 			"target_url": u.String(),
 		})
 		writeJSON(w, http.StatusOK, rpcResponse{
@@ -382,9 +449,9 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 		var rows *sql.Rows
 		var err error
 		if principal.IsAdmin {
-			rows, err = conn.Query(`SELECT id, slug, domain, target_url, title, redirect_code, clicks, unique_clicks, enabled FROM short_links ORDER BY created_at DESC LIMIT 50`)
+			rows, err = conn.Query(`SELECT id, COALESCE(prefix, ''), slug, domain, target_url, title, redirect_code, clicks, unique_clicks, enabled FROM short_links ORDER BY created_at DESC LIMIT 50`)
 		} else {
-			rows, err = conn.Query(`SELECT id, slug, domain, target_url, title, redirect_code, clicks, unique_clicks, enabled FROM short_links WHERE owner_id = ? ORDER BY created_at DESC LIMIT 50`, principal.UserID)
+			rows, err = conn.Query(`SELECT id, COALESCE(prefix, ''), slug, domain, target_url, title, redirect_code, clicks, unique_clicks, enabled FROM short_links WHERE owner_id = ? ORDER BY created_at DESC LIMIT 50`, principal.UserID)
 		}
 		if err != nil {
 			writeJSON(w, http.StatusOK, rpcResponse{
@@ -397,15 +464,18 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 		defer rows.Close()
 		items := make([]map[string]any, 0)
 		for rows.Next() {
-			var id, slug, dom, target, title string
+			var id, prefix, slug, dom, target, title string
 			var redir int
 			var clicks, uv int64
 			var enabled bool
-			if rows.Scan(&id, &slug, &dom, &target, &title, &redir, &clicks, &uv, &enabled) == nil {
+			if rows.Scan(&id, &prefix, &slug, &dom, &target, &title, &redir, &clicks, &uv, &enabled) == nil {
+				shortPath := config.FormatShortPath(prefix, slug)
 				items = append(items, map[string]any{
 					"id":           id,
+					"prefix":       prefix,
 					"slug":         slug,
 					"domain":       dom,
+					"short_url":    "https://" + dom + "/" + shortPath,
 					"target_url":   target,
 					"title":        title,
 					"redirectCode": redir,
@@ -443,20 +513,51 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 			})
 			return
 		}
-		var id, dom, target, title string
+		filterByPrefix := false
+		lookupPrefix := ""
+		if rawPrefixVal, exists := call.Arguments["prefix"]; exists {
+			rawPrefixStr, _ := rawPrefixVal.(string)
+			lookupPrefix = config.NormalizeShortLinkPrefix(rawPrefixStr)
+			filterByPrefix = true
+		} else if strings.Contains(slug, "/") {
+			activePrefixes := []string{"get"}
+			if s.cfg != nil {
+				activePrefixes = s.cfg.Get().EffectiveShortLinkPrefixes()
+			}
+			if p, sPart, ok := config.ParseShortLinkPath(slug, activePrefixes); ok {
+				lookupPrefix = p
+				slug = sPart
+				filterByPrefix = true
+			}
+		}
+		var id, prefix, dom, target, title string
 		var redir int
 		var clicks, uv int64
 		var err error
 		if principal.IsAdmin {
-			err = conn.QueryRow(
-				`SELECT id, domain, target_url, title, redirect_code, clicks, unique_clicks FROM short_links WHERE slug = ? LIMIT 1`,
-				slug,
-			).Scan(&id, &dom, &target, &title, &redir, &clicks, &uv)
+			if filterByPrefix {
+				err = conn.QueryRow(
+					`SELECT id, COALESCE(prefix, ''), domain, target_url, title, redirect_code, clicks, unique_clicks FROM short_links WHERE COALESCE(prefix, '') = ? AND slug = ? LIMIT 1`,
+					lookupPrefix, slug,
+				).Scan(&id, &prefix, &dom, &target, &title, &redir, &clicks, &uv)
+			} else {
+				err = conn.QueryRow(
+					`SELECT id, COALESCE(prefix, ''), domain, target_url, title, redirect_code, clicks, unique_clicks FROM short_links WHERE slug = ? LIMIT 1`,
+					slug,
+				).Scan(&id, &prefix, &dom, &target, &title, &redir, &clicks, &uv)
+			}
 		} else {
-			err = conn.QueryRow(
-				`SELECT id, domain, target_url, title, redirect_code, clicks, unique_clicks FROM short_links WHERE slug = ? AND owner_id = ? LIMIT 1`,
-				slug, principal.UserID,
-			).Scan(&id, &dom, &target, &title, &redir, &clicks, &uv)
+			if filterByPrefix {
+				err = conn.QueryRow(
+					`SELECT id, COALESCE(prefix, ''), domain, target_url, title, redirect_code, clicks, unique_clicks FROM short_links WHERE COALESCE(prefix, '') = ? AND slug = ? AND owner_id = ? LIMIT 1`,
+					lookupPrefix, slug, principal.UserID,
+				).Scan(&id, &prefix, &dom, &target, &title, &redir, &clicks, &uv)
+			} else {
+				err = conn.QueryRow(
+					`SELECT id, COALESCE(prefix, ''), domain, target_url, title, redirect_code, clicks, unique_clicks FROM short_links WHERE slug = ? AND owner_id = ? LIMIT 1`,
+					slug, principal.UserID,
+				).Scan(&id, &prefix, &dom, &target, &title, &redir, &clicks, &uv)
+			}
 		}
 		if err != nil {
 			writeJSON(w, http.StatusOK, rpcResponse{
@@ -466,10 +567,13 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 			})
 			return
 		}
+		shortPath := config.FormatShortPath(prefix, slug)
 		resJSON, _ := json.Marshal(map[string]any{
 			"id":           id,
+			"prefix":       prefix,
 			"slug":         slug,
 			"domain":       dom,
+			"short_url":    "https://" + dom + "/" + shortPath,
 			"target_url":   target,
 			"title":        title,
 			"redirectCode": redir,

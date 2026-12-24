@@ -20,10 +20,14 @@ type Store interface {
 }
 
 type HybridCache struct {
-	redisClient *redis.Client
-	sqlStore    *db.Store
-	memMu       sync.RWMutex
-	mem         map[string]memItem
+	redisMu          sync.RWMutex
+	redisClient      *redis.Client
+	redisCfg         config.RedisConfig
+	redisHealthy     bool
+	redisLastCheckAt time.Time
+	sqlStore         *db.Store
+	memMu            sync.RWMutex
+	mem              map[string]memItem
 }
 
 type memItem struct {
@@ -40,38 +44,98 @@ func NewMemorySQLFallback(sqlStore *db.Store) *HybridCache {
 
 func NewWithFallback(cfg config.RedisConfig, sqlStore *db.Store) Store {
 	hc := NewMemorySQLFallback(sqlStore)
+	hc.redisCfg = cfg
 	if !cfg.Enabled || cfg.Addr == "" {
 		return hc
 	}
 	rdb := redis.NewClient(&redis.Options{
-		Addr:        cfg.Addr,
-		Password:    cfg.Password,
-		DB:          cfg.DB,
-		DialTimeout: 2 * time.Second,
+		Addr:         cfg.Addr,
+		Password:     cfg.Password,
+		DB:           cfg.DB,
+		DialTimeout:  2 * time.Second,
+		ReadTimeout:  2 * time.Second,
+		WriteTimeout: 2 * time.Second,
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+	hc.redisClient = rdb
+	hc.redisLastCheckAt = time.Now()
 	if err := rdb.Ping(ctx).Err(); err != nil {
 		log.Printf("redis unreachable (%v), automatically falling back to SQL Cache", err)
-		_ = rdb.Close()
+		hc.redisHealthy = false
 		return hc
 	}
-	hc.redisClient = rdb
+	hc.redisHealthy = true
 	return hc
 }
 
+func (c *HybridCache) activeRedisClient() *redis.Client {
+	c.redisMu.RLock()
+	rdb := c.redisClient
+	healthy := c.redisHealthy
+	lastCheck := c.redisLastCheckAt
+	c.redisMu.RUnlock()
+
+	if rdb == nil {
+		return nil
+	}
+	if healthy {
+		return rdb
+	}
+	// Periodically probe Redis so it recovers automatically without restart.
+	if time.Since(lastCheck) < 15*time.Second {
+		return nil
+	}
+	c.redisMu.Lock()
+	defer c.redisMu.Unlock()
+	if c.redisHealthy || time.Since(c.redisLastCheckAt) < 15*time.Second {
+		if c.redisHealthy {
+			return c.redisClient
+		}
+		return nil
+	}
+	c.redisLastCheckAt = time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	if err := c.redisClient.Ping(ctx).Err(); err == nil {
+		log.Printf("redis connection restored, resuming redis acceleration")
+		c.redisHealthy = true
+		return c.redisClient
+	}
+	return nil
+}
+
+func (c *HybridCache) markRedisUnhealthy(err error) {
+	if err == nil || err == redis.Nil {
+		return
+	}
+	c.redisMu.Lock()
+	if c.redisHealthy {
+		log.Printf("redis error (%v), falling back to memory + SQL Cache", err)
+		c.redisHealthy = false
+		c.redisLastCheckAt = time.Now()
+	}
+	c.redisMu.Unlock()
+}
+
 func (c *HybridCache) EngineName() string {
-	if c.redisClient != nil {
+	c.redisMu.RLock()
+	healthy := c.redisClient != nil && c.redisHealthy
+	c.redisMu.RUnlock()
+	if healthy {
 		return "redis"
 	}
 	return "sql_cache"
 }
 
 func (c *HybridCache) Get(ctx context.Context, key string) (string, bool) {
-	if c.redisClient != nil {
-		val, err := c.redisClient.Get(ctx, key).Result()
+	if rdb := c.activeRedisClient(); rdb != nil {
+		val, err := rdb.Get(ctx, key).Result()
 		if err == nil {
 			return val, true
+		}
+		if err != redis.Nil {
+			c.markRedisUnhealthy(err)
 		}
 	}
 
@@ -87,6 +151,9 @@ func (c *HybridCache) Get(ctx context.Context, key string) (string, bool) {
 		var exp int64
 		err := conn.QueryRowContext(ctx, `SELECT cache_value, expires_at FROM kv_cache WHERE cache_key = ?`, key).Scan(&val, &exp)
 		if err == nil && exp > time.Now().Unix() {
+			c.memMu.Lock()
+			c.mem[key] = memItem{val: val, expiresAt: exp}
+			c.memMu.Unlock()
 			return val, true
 		}
 	}
@@ -94,10 +161,12 @@ func (c *HybridCache) Get(ctx context.Context, key string) (string, bool) {
 }
 
 func (c *HybridCache) Set(ctx context.Context, key, val string, ttl time.Duration) error {
-	if c.redisClient != nil {
-		if err := c.redisClient.Set(ctx, key, val, ttl).Err(); err == nil {
+	if rdb := c.activeRedisClient(); rdb != nil {
+		err := rdb.Set(ctx, key, val, ttl).Err()
+		if err == nil {
 			return nil
 		}
+		c.markRedisUnhealthy(err)
 	}
 	exp := time.Now().Add(ttl).Unix()
 	c.memMu.Lock()
@@ -106,12 +175,15 @@ func (c *HybridCache) Set(ctx context.Context, key, val string, ttl time.Duratio
 
 	if c.sqlStore.DB() != nil {
 		return c.sqlStore.WithWriteLock(func(conn *sql.DB) error {
-			_, err := conn.ExecContext(
-				ctx,
-				`INSERT INTO kv_cache (cache_key, cache_value, expires_at) VALUES (?, ?, ?)
-				 ON CONFLICT(cache_key) DO UPDATE SET cache_value = excluded.cache_value, expires_at = excluded.expires_at`,
-				key, val, exp,
-			)
+			var query string
+			if c.sqlStore.Driver() == "mysql" {
+				query = `INSERT INTO kv_cache (cache_key, cache_value, expires_at) VALUES (?, ?, ?)
+				         ON DUPLICATE KEY UPDATE cache_value = VALUES(cache_value), expires_at = VALUES(expires_at)`
+			} else {
+				query = `INSERT INTO kv_cache (cache_key, cache_value, expires_at) VALUES (?, ?, ?)
+				         ON CONFLICT(cache_key) DO UPDATE SET cache_value = excluded.cache_value, expires_at = excluded.expires_at`
+			}
+			_, err := conn.ExecContext(ctx, query, key, val, exp)
 			return err
 		})
 	}
@@ -119,8 +191,10 @@ func (c *HybridCache) Set(ctx context.Context, key, val string, ttl time.Duratio
 }
 
 func (c *HybridCache) Delete(ctx context.Context, key string) error {
-	if c.redisClient != nil {
-		_ = c.redisClient.Del(ctx, key).Err()
+	if rdb := c.activeRedisClient(); rdb != nil {
+		if err := rdb.Del(ctx, key).Err(); err != nil && err != redis.Nil {
+			c.markRedisUnhealthy(err)
+		}
 	}
 	c.memMu.Lock()
 	delete(c.mem, key)

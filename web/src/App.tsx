@@ -104,6 +104,7 @@ interface ReferrerSite {
 
 interface ClickLog {
   id: string;
+  prefix?: string;
   slug?: string;
   domain?: string;
   referrerHost: string;
@@ -152,6 +153,8 @@ interface InvalidInterstitialConfig {
 interface SettingsState {
   issuerUrl: string;
   adminPath: string;
+  shortLinkPrefixes?: string[];
+  defaultShortLinkPrefix?: string;
   rootRedirectEnabled: boolean;
   rootRedirectUrl: string;
   oauthEnabled: boolean;
@@ -493,6 +496,8 @@ export default function App() {
   // Workspace states
   const [links, setLinks] = useState<ProductionShortLink[]>([]);
   const [groups, setGroups] = useState<ProductionLinkGroup[]>([]);
+  const [shortLinkPrefixes, setShortLinkPrefixes] = useState<string[]>(['get']);
+  const [defaultShortLinkPrefix, setDefaultShortLinkPrefix] = useState<string>('');
   const [currentUserQuota, setCurrentUserQuota] = useState<ProductionUserQuota | null>(null);
   const [domains, setDomains] = useState<ProductionDomain[]>([]);
   const [usersList, setUsersList] = useState<ProductionUser[]>([]);
@@ -604,6 +609,12 @@ export default function App() {
       setLinks(d.links || []);
       setGroups(d.groups || []);
       setCurrentUserQuota(d.currentUserQuota || null);
+      if (Array.isArray(d.shortLinkPrefixes)) {
+        setShortLinkPrefixes(d.shortLinkPrefixes);
+      }
+      if (typeof d.defaultShortLinkPrefix === 'string') {
+        setDefaultShortLinkPrefix(d.defaultShortLinkPrefix);
+      }
     }
     if (aRes && aRes.ok) {
       setAnalytics(await aRes.json());
@@ -619,6 +630,12 @@ export default function App() {
     if (sRes && sRes.ok) {
       const d = await sRes.json();
       setSettings(d);
+      if (Array.isArray(d.shortLinkPrefixes)) {
+        setShortLinkPrefixes(d.shortLinkPrefixes);
+      }
+      if (typeof d.defaultShortLinkPrefix === 'string') {
+        setDefaultShortLinkPrefix(d.defaultShortLinkPrefix);
+      }
       if (d.invalidInterstitial) {
         setInvalidInterstitial((prev) => prev || d.invalidInterstitial);
       }
@@ -1461,6 +1478,12 @@ export default function App() {
       setOauthWebhookSecret('');
       setSmtpPassword('');
       setTurnstileSecretKey('');
+      if (Array.isArray(b.shortLinkPrefixes)) {
+        setShortLinkPrefixes(b.shortLinkPrefixes);
+      }
+      if (typeof b.defaultShortLinkPrefix === 'string') {
+        setDefaultShortLinkPrefix(b.defaultShortLinkPrefix);
+      }
       const nextAdminPath = typeof b.adminPath === 'string' && b.adminPath ? b.adminPath : settings.adminPath;
       const nextAntiBotMode =
         b.antiBotMode === 'builtin' || b.antiBotMode === 'turnstile' || b.antiBotMode === 'off'
@@ -2102,6 +2125,8 @@ export default function App() {
             groups={groups}
             domains={domains}
             issuerUrl={settings?.issuerUrl || ''}
+            shortLinkPrefixes={shortLinkPrefixes}
+            defaultShortLinkPrefix={defaultShortLinkPrefix}
             currentUserQuota={currentUserQuota}
             isAdmin={isAdmin}
             onRefresh={loadWorkspace}
@@ -2163,7 +2188,9 @@ export default function App() {
                   {analytics.recentClicks.map((c) => (
                     <tr key={c.id}>
                       <td className="py-2.5 px-4 font-mono text-slate-500 whitespace-nowrap">{c.timestamp.replace('T', ' ').slice(0, 19)}</td>
-                      <td className="py-2.5 px-3 font-mono text-blue-600">/{c.slug}</td>
+                      <td className="py-2.5 px-3 font-mono text-blue-600">
+                        /{c.prefix ? `${c.prefix}/` : ''}{c.slug}
+                      </td>
                       <td className="py-2.5 px-3">
                         <div className="font-mono font-medium">{c.referrerHost}</div>
                         {c.referrerUrl && <div className="text-[11px] font-mono text-slate-400 truncate max-w-xs">{c.referrerUrl}</div>}

@@ -118,6 +118,8 @@ type Config struct {
 	Initialized              bool                      `json:"initialized"`
 	IssuerURL                string                    `json:"issuer_url"`
 	AdminPath                string                    `json:"admin_path"`
+	ShortLinkPrefixes        []string                  `json:"short_link_prefixes"`
+	DefaultShortLinkPrefix   string                    `json:"default_short_link_prefix"`
 	AllowRegistration        bool                      `json:"allow_registration"`
 	RequireEmailVerification bool                      `json:"require_email_verification"`
 	RootRedirectEnabled      bool                      `json:"root_redirect_enabled"`
@@ -147,6 +149,174 @@ func (c Config) IssuerHostname() string {
 		return "localhost"
 	}
 	return u.Hostname()
+}
+
+// NormalizeShortLinkPrefix trims slashes/whitespace and lowercases a route prefix segment.
+func NormalizeShortLinkPrefix(raw string) string {
+	return strings.ToLower(strings.Trim(strings.TrimSpace(raw), "/"))
+}
+
+// IsReservedRouteSegment reports whether a single path segment is reserved by system routes.
+func IsReservedRouteSegment(seg string) bool {
+	switch strings.ToLower(strings.Trim(strings.TrimSpace(seg), "/")) {
+	case "api", "mcp", "health", "assets", "static", "setup", "oauth", "auth",
+		"login", "logout", "logged-out", "callback", "webhooks", "r",
+		"robots.txt", "sitemap.xml", "favicon.ico":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidShortLinkPrefix checks lowercase ASCII charset [a-z0-9][a-z0-9_-]{0,15}.
+func IsValidShortLinkPrefix(prefix string) bool {
+	if len(prefix) == 0 || len(prefix) > 16 {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		ch := prefix[i]
+		isLowerAlnum := (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+		if i == 0 && !isLowerAlnum {
+			return false
+		}
+		if !isLowerAlnum && ch != '-' && ch != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// IsValidShortLinkSlug checks ASCII charset [a-zA-Z0-9][a-zA-Z0-9_-]{0,63}.
+func IsValidShortLinkSlug(slug string) bool {
+	if len(slug) == 0 || len(slug) > 64 {
+		return false
+	}
+	for i := 0; i < len(slug); i++ {
+		ch := slug[i]
+		isAlnum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if i == 0 && !isAlnum {
+			return false
+		}
+		if !isAlnum && ch != '-' && ch != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateShortLinkPrefix validates a route prefix (empty string means root path "/{slug}").
+func ValidateShortLinkPrefix(raw, adminPath string) (string, string) {
+	p := NormalizeShortLinkPrefix(raw)
+	if p == "" {
+		return "", ""
+	}
+	if !IsValidShortLinkPrefix(p) {
+		return "", "路由前缀仅支持小写字母、数字、连字符(-)或下划线(_)，长度 1-16 位（例如 get、go、s）。"
+	}
+	if IsReservedRouteSegment(p) {
+		return "", "前缀 \"/" + p + "\" 为系统保留路径，请更换其他名称。"
+	}
+	adminSeg := strings.ToLower(strings.Trim(strings.TrimSpace(adminPath), "/"))
+	if adminSeg != "" && p == adminSeg {
+		return "", "前缀 \"/" + p + "\" 与当前管理后台入口路径冲突。"
+	}
+	return p, ""
+}
+
+// NormalizeShortLinkPrefixList validates and deduplicates a list of configured prefixes.
+func NormalizeShortLinkPrefixList(raw []string, adminPath string) ([]string, string) {
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		clean := NormalizeShortLinkPrefix(item)
+		if clean == "" {
+			continue
+		}
+		validated, errMsg := ValidateShortLinkPrefix(clean, adminPath)
+		if errMsg != "" {
+			return nil, errMsg
+		}
+		if !seen[validated] {
+			seen[validated] = true
+			out = append(out, validated)
+		}
+	}
+	return out, ""
+}
+
+// FormatShortPath renders "prefix/slug" when prefix is non-empty, or "slug" for root links.
+func FormatShortPath(prefix, slug string) string {
+	p := NormalizeShortLinkPrefix(prefix)
+	s := strings.Trim(strings.TrimSpace(slug), "/")
+	if p != "" {
+		return p + "/" + s
+	}
+	return s
+}
+
+// ParseShortLinkPath parses a request path into (prefix, slug) using configured activePrefixes.
+// Returns ok=false for invalid chars, overlong segments, unknown prefixes, or >2 path segments.
+func ParseShortLinkPath(reqPath string, activePrefixes []string) (prefix string, slug string, ok bool) {
+	clean := strings.Trim(strings.TrimSpace(reqPath), "/")
+	if clean == "" {
+		return "", "", false
+	}
+	if !strings.Contains(clean, "/") {
+		if IsValidShortLinkSlug(clean) {
+			return "", clean, true
+		}
+		return "", "", false
+	}
+	parts := strings.Split(clean, "/")
+	if len(parts) != 2 {
+		return "", "", false
+	}
+	p := strings.ToLower(parts[0])
+	s := parts[1]
+	if !IsValidShortLinkSlug(s) {
+		return "", "", false
+	}
+	for _, allowed := range activePrefixes {
+		if NormalizeShortLinkPrefix(allowed) == p && p != "" {
+			return p, s, true
+		}
+	}
+	return "", "", false
+}
+
+// EffectiveShortLinkPrefixes returns normalized, deduplicated active prefixes (empty slice allowed for root-only mode).
+func (c Config) EffectiveShortLinkPrefixes() []string {
+	if c.ShortLinkPrefixes == nil {
+		return []string{"get"}
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(c.ShortLinkPrefixes))
+	for _, raw := range c.ShortLinkPrefixes {
+		p := NormalizeShortLinkPrefix(raw)
+		if p != "" && IsValidShortLinkPrefix(p) && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// EffectiveDefaultShortLinkPrefix returns the default prefix for newly created links ("" or an active prefix).
+func (c Config) EffectiveDefaultShortLinkPrefix() string {
+	active := c.EffectiveShortLinkPrefixes()
+	def := NormalizeShortLinkPrefix(c.DefaultShortLinkPrefix)
+	if def == "" {
+		return ""
+	}
+	for _, p := range active {
+		if p == def {
+			return def
+		}
+	}
+	if len(active) > 0 {
+		return active[0]
+	}
+	return ""
 }
 
 func (c Config) EffectiveOAuthIssuer() string {
@@ -450,6 +620,8 @@ func DefaultConfig(dataDir string) Config {
 		Initialized:              false,
 		IssuerURL:                "https://u.wimotek.com",
 		AdminPath:                "/admin",
+		ShortLinkPrefixes:        []string{"get"},
+		DefaultShortLinkPrefix:   "",
 		AllowRegistration:        false,
 		RequireEmailVerification: true,
 		RootRedirectEnabled:      false,
@@ -514,6 +686,12 @@ func (m *Manager) Load() (Config, error) {
 	}
 	if cfg.AdminPath == "" {
 		cfg.AdminPath = "/admin"
+	}
+	if cfg.ShortLinkPrefixes == nil {
+		cfg.ShortLinkPrefixes = []string{"get"}
+	} else {
+		cfg.ShortLinkPrefixes = cfg.EffectiveShortLinkPrefixes()
+		cfg.DefaultShortLinkPrefix = cfg.EffectiveDefaultShortLinkPrefix()
 	}
 	if cfg.OAuth.IssuerURL == "" {
 		cfg.OAuth.IssuerURL = "https://auth.wimotek.com"

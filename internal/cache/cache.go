@@ -128,6 +128,66 @@ func (c *HybridCache) EngineName() string {
 	return "sql_cache"
 }
 
+// Reconfigure hot-reloads the Redis client connection without restarting the server.
+// If Redis is unreachable, it safely keeps the memory + SQL Cache fallback active.
+func (c *HybridCache) Reconfigure(cfg config.RedisConfig) error {
+	c.redisMu.Lock()
+	old := c.redisClient
+	c.redisClient = nil
+	c.redisHealthy = false
+	c.redisCfg = cfg
+	c.redisLastCheckAt = time.Now()
+	c.redisMu.Unlock()
+
+	if old != nil {
+		_ = old.Close()
+	}
+	if !cfg.Enabled || cfg.Addr == "" {
+		return nil
+	}
+
+	rdb := redis.NewClient(&redis.Options{
+		Addr:         cfg.Addr,
+		Password:     cfg.Password,
+		DB:           cfg.DB,
+		DialTimeout:  2 * time.Second,
+		ReadTimeout:  2 * time.Second,
+		WriteTimeout: 2 * time.Second,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := rdb.Ping(ctx).Err()
+
+	c.redisMu.Lock()
+	c.redisClient = rdb
+	c.redisLastCheckAt = time.Now()
+	if err != nil {
+		log.Printf("redis reconfigure unreachable (%v), falling back to SQL Cache", err)
+		c.redisHealthy = false
+	} else {
+		log.Printf("redis reconfigured and connected (%s, db=%d)", cfg.Addr, cfg.DB)
+		c.redisHealthy = true
+	}
+	c.redisMu.Unlock()
+	return err
+}
+
+// PingConfig tests connectivity to a candidate Redis configuration without modifying active cache state.
+func PingConfig(ctx context.Context, cfg config.RedisConfig) (time.Duration, error) {
+	rdb := redis.NewClient(&redis.Options{
+		Addr:         cfg.Addr,
+		Password:     cfg.Password,
+		DB:           cfg.DB,
+		DialTimeout:  3 * time.Second,
+		ReadTimeout:  3 * time.Second,
+		WriteTimeout: 3 * time.Second,
+	})
+	defer rdb.Close()
+	start := time.Now()
+	err := rdb.Ping(ctx).Err()
+	return time.Since(start), err
+}
+
 func (c *HybridCache) Get(ctx context.Context, key string) (string, bool) {
 	if rdb := c.activeRedisClient(); rdb != nil {
 		val, err := rdb.Get(ctx, key).Result()

@@ -192,6 +192,11 @@ interface SettingsState {
   autoHealthCheckEnabled?: boolean;
   autoCheckOnCreate?: boolean;
   healthCheckTimeoutSec?: number;
+  cacheEngine?: 'redis' | 'sql_cache';
+  redisEnabled?: boolean;
+  redisAddr?: string;
+  redisDb?: number;
+  redisPasswordConfigured?: boolean;
   invalidInterstitial?: InvalidInterstitialConfig;
 }
 
@@ -568,6 +573,12 @@ export default function App() {
   const [smtpTesting, setSmtpTesting] = useState(false);
   const setSmtpTestMsg = useToastSetter('success');
   const setSmtpTestErr = useToastSetter('error');
+  const [redisPasswordInput, setRedisPasswordInput] = useState('');
+  const [showRedisPassword, setShowRedisPassword] = useState(false);
+  const [redisClearPassword, setRedisClearPassword] = useState(false);
+  const [redisTesting, setRedisTesting] = useState(false);
+  const setRedisTestMsg = useToastSetter('success');
+  const setRedisTestErr = useToastSetter('error');
   const [smtpPresetHint, setSmtpPresetHint] = useState('');
   const [showOAuthAdvanced, setShowOAuthAdvanced] = useState(false);
   const setSettingsMsg = useToastSetter('auto');
@@ -1348,6 +1359,34 @@ export default function App() {
     }
   }
 
+  async function handleTestRedis() {
+    if (!settings || !isAdmin) return;
+    setRedisTesting(true);
+    setRedisTestMsg('');
+    setRedisTestErr('');
+    try {
+      const res = await fetch('/api/settings/test-redis', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          redisAddr: (settings.redisAddr || '').trim(),
+          redisDb: Math.min(15, Math.max(0, Number(settings.redisDb ?? 0) || 0)),
+          redisPassword: redisPasswordInput.trim() || undefined,
+          redisClearPassword,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setRedisTestErr(body.error || '连接 Redis 失败');
+        return;
+      }
+      setRedisTestMsg(body.message || 'Redis 连接成功！');
+    } finally {
+      setRedisTesting(false);
+    }
+  }
+
   async function handleLogout() {
     const res = await fetch('/logout', { method: 'POST', credentials: 'include' }).catch(() => null);
     setInMemoryAuthToken('');
@@ -1486,6 +1525,8 @@ export default function App() {
       smtpConfigured: _ignoreSmtpConfigured,
       smtpPasswordConfigured: _ignoreSmtpPwdCfg,
       allowRegistration: _ignoreAllowRegistration,
+      cacheEngine: _ignoreCacheEngine,
+      redisPasswordConfigured: _ignoreRedisPwdCfg,
       ...restSettings
     } = settings;
     const loginMode = settings.oauthLoginMode === 'direct_redirect' ? 'direct_redirect' : 'local_button';
@@ -1493,6 +1534,7 @@ export default function App() {
       ...restSettings,
       oauthLoginMode: loginMode,
       oauthAutoRedirect: loginMode === 'direct_redirect',
+      redisClearPassword,
     };
     if (oauthClientSecret.trim()) {
       payload.oauthClientSecret = oauthClientSecret.trim();
@@ -1505,6 +1547,9 @@ export default function App() {
     }
     if (turnstileSecretKey.trim()) {
       payload.turnstileSecretKey = turnstileSecretKey.trim();
+    }
+    if (!redisClearPassword && redisPasswordInput.trim()) {
+      payload.redisPassword = redisPasswordInput.trim();
     }
     const prevAdminPath = status?.admin_path || '';
     const res = await fetch('/api/settings', {
@@ -1519,6 +1564,8 @@ export default function App() {
       setOauthWebhookSecret('');
       setSmtpPassword('');
       setTurnstileSecretKey('');
+      setRedisPasswordInput('');
+      setRedisClearPassword(false);
       if (Array.isArray(b.shortLinkPrefixes)) {
         setShortLinkPrefixes(b.shortLinkPrefixes);
       }
@@ -1549,6 +1596,8 @@ export default function App() {
           // ignore
         }
         setSettingsMsg(`系统配置已保存。管理后台入口已更新为 ${nextAdminPath}（原入口 ${prevAdminPath} 将返回 404，启动日志亦会打印备查）。`);
+      } else if (typeof b.redisNotice === 'string' && b.redisNotice) {
+        setSettingsMsg(b.redisNotice);
       } else {
         setSettingsMsg('系统配置已保存。');
       }
@@ -2705,7 +2754,7 @@ export default function App() {
                 <div>
                   <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">系统设置</h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    DB: {auditData.dbDriver} · OAuth:{' '}
+                    DB: {auditData.dbDriver} · Cache: {settings.cacheEngine || 'sql_cache'} · OAuth:{' '}
                     <span
                       className={
                         settings.oauthEnabled
@@ -2844,6 +2893,129 @@ export default function App() {
                     修改后旧入口（如 /admin）将立即返回 404，仅新路径可进入管理后台；服务启动日志亦会打印当前入口路径备查。
                   </span>
                 </label>
+              </div>
+
+              {/* Redis Cache Acceleration Configuration */}
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40 p-4 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Database className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                    <div>
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">
+                        Redis 缓存加速（热重载 · 自动回退保护）
+                      </div>
+                      <div className="text-slate-500 dark:text-slate-400 mt-0.5">
+                        开启后短链跳转与限流优先使用 Redis；保存后立即热重载生效，不可达时自动切换至内存 + SQL Cache，恢复后自动切回。
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className={`font-mono text-[11px] font-medium ${
+                      settings.cacheEngine === 'redis'
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    当前引擎：{settings.cacheEngine === 'redis' ? 'Redis 已连接' : 'SQL Cache（回退）'}
+                  </span>
+                </div>
+
+                <label className="flex items-start gap-2.5 cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    disabled={!isAdmin}
+                    checked={Boolean(settings.redisEnabled)}
+                    onChange={(e) => setSettings({ ...settings, redisEnabled: e.target.checked })}
+                    className="mt-0.5"
+                  />
+                  <span className="font-medium text-slate-900 dark:text-slate-100">
+                    启用 Redis 缓存加速
+                  </span>
+                </label>
+
+                {settings.redisEnabled && (
+                  <div className="space-y-3 pt-1 pl-6">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <label className="space-y-1">
+                        <span className="text-slate-600 dark:text-slate-400 font-medium">Redis 地址 (host:port)</span>
+                        <input
+                          type="text"
+                          disabled={!isAdmin}
+                          value={settings.redisAddr || ''}
+                          onChange={(e) => setSettings({ ...settings, redisAddr: e.target.value })}
+                          placeholder="127.0.0.1:6379 或 redis:6379"
+                          className="ergonomic-input px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                        />
+                      </label>
+
+                      <label className="space-y-1">
+                        <span className="text-slate-600 dark:text-slate-400 font-medium">数据库编号 (DB 0–15)</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={15}
+                          disabled={!isAdmin}
+                          value={settings.redisDb ?? 0}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              redisDb: Math.min(15, Math.max(0, Number(e.target.value) || 0)),
+                            })
+                          }
+                          className="ergonomic-input px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label htmlFor="prod-redis-password" className="text-slate-600 dark:text-slate-400 font-medium block">
+                        Redis 密码（可选，留空保持已保存密码不变）
+                      </label>
+                      <div className="relative ergonomic-input">
+                        <input
+                          id="prod-redis-password"
+                          type={showRedisPassword ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          disabled={!isAdmin || redisClearPassword}
+                          value={redisPasswordInput}
+                          onChange={(e) => setRedisPasswordInput(e.target.value)}
+                          placeholder={settings.redisPasswordConfigured ? '已配置密码，留空保持不变' : '无密码可留空'}
+                          className="w-full px-3 py-2 pr-9 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 disabled:opacity-50"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowRedisPassword((v) => !v)}
+                          aria-label="切换显示 Redis 密码"
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                        >
+                          {showRedisPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                      {settings.redisPasswordConfigured && (
+                        <label className="inline-flex items-center gap-1.5 pt-1 text-[11px] text-slate-500 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={redisClearPassword}
+                            onChange={(e) => setRedisClearPassword(e.target.checked)}
+                          />
+                          保存时清除已配置的 Redis 密码
+                        </label>
+                      )}
+                    </div>
+
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        disabled={!isAdmin || redisTesting}
+                        onClick={() => void handleTestRedis()}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-blue-600 text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30 font-medium disabled:opacity-50"
+                      >
+                        <Plug className="w-3.5 h-3.5" />
+                        {redisTesting ? '测试中...' : '测试 Redis 连接'}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </section>
 

@@ -3382,6 +3382,11 @@ func NewRouter(d Deps) http.Handler {
 				"healthCheckTimeoutSec":        healthcheck.NormalizeTimeoutSec(cfg.HealthCheck.TimeoutSeconds),
 				"interstitial":                 cfg.Interstitial,
 				"invalidInterstitial":          cfg.InvalidInterstitial,
+				"cacheEngine":                  d.Cache.EngineName(),
+				"redisEnabled":                 cfg.Redis.Enabled,
+				"redisAddr":                    cfg.Redis.Addr,
+				"redisDb":                      cfg.Redis.DB,
+				"redisPasswordConfigured":      cfg.Redis.Password != "",
 			})
 		case http.MethodPatch:
 			var req struct {
@@ -3414,6 +3419,11 @@ func NewRouter(d Deps) http.Handler {
 				AutoHealthCheckEnabled  *bool     `json:"autoHealthCheckEnabled"`
 				AutoCheckOnCreate       *bool     `json:"autoCheckOnCreate"`
 				HealthCheckTimeoutSec   *int      `json:"healthCheckTimeoutSec"`
+				RedisEnabled            *bool     `json:"redisEnabled"`
+				RedisAddr               *string   `json:"redisAddr"`
+				RedisDB                 *int      `json:"redisDb"`
+				RedisPassword           *string   `json:"redisPassword"`
+				RedisClearPassword      *bool     `json:"redisClearPassword"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid settings payload"})
@@ -3633,6 +3643,41 @@ func NewRouter(d Deps) http.Handler {
 				cfg.HealthCheck.TimeoutSeconds = healthcheck.NormalizeTimeoutSec(*req.HealthCheckTimeoutSec)
 				reloadCron = true
 			}
+			reloadRedis := false
+			if req.RedisEnabled != nil {
+				cfg.Redis.Enabled = *req.RedisEnabled
+				reloadRedis = true
+			}
+			if req.RedisAddr != nil {
+				addr := strings.TrimSpace(*req.RedisAddr)
+				if addr != "" {
+					if _, _, splitErr := net.SplitHostPort(addr); splitErr != nil {
+						writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Redis 地址格式无效，请使用 host:port（例如 127.0.0.1:6379 或 redis:6379）。"})
+						return
+					}
+				}
+				cfg.Redis.Addr = addr
+				reloadRedis = true
+			}
+			if req.RedisDB != nil {
+				if *req.RedisDB < 0 || *req.RedisDB > 15 {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Redis DB 编号必须在 0 到 15 之间。"})
+					return
+				}
+				cfg.Redis.DB = *req.RedisDB
+				reloadRedis = true
+			}
+			if req.RedisClearPassword != nil && *req.RedisClearPassword {
+				cfg.Redis.Password = ""
+				reloadRedis = true
+			} else if req.RedisPassword != nil && strings.TrimSpace(*req.RedisPassword) != "" {
+				cfg.Redis.Password = strings.TrimSpace(*req.RedisPassword)
+				reloadRedis = true
+			}
+			if cfg.Redis.Enabled && strings.TrimSpace(cfg.Redis.Addr) == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "启用 Redis 缓存时请填写地址（例如 127.0.0.1:6379 或 redis:6379）。"})
+				return
+			}
 			if err := d.Config.Save(cfg); err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 				return
@@ -3640,21 +3685,107 @@ func NewRouter(d Deps) http.Handler {
 			if reloadCron && d.Scheduler != nil {
 				d.Scheduler.Reload(cfg)
 			}
+			redisNotice := ""
+			if reloadRedis {
+				if hc, ok := d.Cache.(*cache.HybridCache); ok {
+					if err := hc.Reconfigure(cfg.Redis); err != nil && cfg.Redis.Enabled {
+						redisNotice = fmt.Sprintf("Redis 配置已保存，但当前连接失败（%v），已自动回退至 SQL Cache。", err)
+					}
+				}
+			}
 			if prevAdminPath != cfg.AdminPath {
 				log.Printf("Admin Portal Entry Path updated: %s -> %s (URL: %s%s)", prevAdminPath, cfg.AdminPath, strings.TrimRight(cfg.IssuerURL, "/"), cfg.AdminPath)
 			}
-			d.Audit.Record(u.Email, "update_settings", "/api/settings", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("Updated system/OAuth/Anti-Bot/HealthCheck/SMTP config (AdminPath=%s)", cfg.AdminPath))
+			d.Audit.Record(u.Email, "update_settings", "/api/settings", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("Updated system/OAuth/Anti-Bot/HealthCheck/SMTP/Redis config (AdminPath=%s, Redis=%v)", cfg.AdminPath, cfg.Redis.Enabled))
 			writeJSON(w, http.StatusOK, map[string]any{
-				"ok":                     true,
-				"adminPath":              cfg.AdminPath,
-				"shortLinkPrefixes":      cfg.EffectiveShortLinkPrefixes(),
-				"defaultShortLinkPrefix": cfg.EffectiveDefaultShortLinkPrefix(),
-				"antiBotMode":            cfg.AntiBot.Mode,
-				"turnstileSiteKey":       cfg.EffectiveTurnstileSiteKey(),
+				"ok":                      true,
+				"adminPath":               cfg.AdminPath,
+				"shortLinkPrefixes":       cfg.EffectiveShortLinkPrefixes(),
+				"defaultShortLinkPrefix":  cfg.EffectiveDefaultShortLinkPrefix(),
+				"antiBotMode":             cfg.AntiBot.Mode,
+				"turnstileSiteKey":        cfg.EffectiveTurnstileSiteKey(),
+				"cacheEngine":             d.Cache.EngineName(),
+				"redisEnabled":            cfg.Redis.Enabled,
+				"redisAddr":               cfg.Redis.Addr,
+				"redisDb":                 cfg.Redis.DB,
+				"redisPasswordConfigured": cfg.Redis.Password != "",
+				"redisNotice":             redisNotice,
 			})
 		default:
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		}
+	})
+
+	// Test live Redis connectivity (admin-only; supports unsaved draft overrides)
+	mux.HandleFunc("/api/settings/test-redis", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		u, ok := requireSessionUser(w, r)
+		if !ok {
+			return
+		}
+		if !isAdminRole(u.Role) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅管理员可测试 Redis 连接"})
+			return
+		}
+		var req struct {
+			RedisAddr          string `json:"redisAddr"`
+			RedisDB            *int   `json:"redisDb"`
+			RedisPassword      string `json:"redisPassword"`
+			RedisClearPassword bool   `json:"redisClearPassword"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数格式无效"})
+			return
+		}
+		cfg := d.Config.Get()
+		addr := strings.TrimSpace(req.RedisAddr)
+		if addr == "" {
+			addr = strings.TrimSpace(cfg.Redis.Addr)
+		}
+		if addr == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请填写 Redis 服务器地址（例如 127.0.0.1:6379）"})
+			return
+		}
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Redis 地址格式无效，请使用 host:port"})
+			return
+		}
+		dbIdx := cfg.Redis.DB
+		if req.RedisDB != nil {
+			if *req.RedisDB < 0 || *req.RedisDB > 15 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Redis DB 编号必须在 0 到 15 之间"})
+				return
+			}
+			dbIdx = *req.RedisDB
+		}
+		pwd := ""
+		if !req.RedisClearPassword {
+			if strings.TrimSpace(req.RedisPassword) != "" {
+				pwd = strings.TrimSpace(req.RedisPassword)
+			} else if addr == cfg.Redis.Addr {
+				pwd = cfg.Redis.Password
+			}
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		latency, err := cache.PingConfig(ctx, config.RedisConfig{
+			Enabled:  true,
+			Addr:     addr,
+			Password: pwd,
+			DB:       dbIdx,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": fmt.Sprintf("连接 Redis 失败：%v", err)})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"latencyMs": latency.Milliseconds(),
+			"message":   fmt.Sprintf("Redis 连接成功（%s · DB %d · %dms）", addr, dbIdx, latency.Milliseconds()),
+		})
 	})
 
 	// Send live SMTP test email (admin-only; supports unsaved draft overrides)

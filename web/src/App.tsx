@@ -2,27 +2,35 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
+  CalendarClock,
   ChevronDown,
   ChevronRight,
   Code2,
   Cpu,
+  Database,
   Eye,
   EyeOff,
   FileCode2,
   Globe,
-  Globe2,
+  KeyRound,
   Link2,
   Lock,
   LogOut,
   Mail,
+  Menu,
+  Monitor,
+  Moon,
   Pencil,
   Plug,
   RotateCcw,
   Save,
   Send,
   Settings,
+  Shield,
   ShieldCheck,
   SlidersHorizontal,
+  Sun,
   Unplug,
   UserCheck,
   UserPlus,
@@ -41,12 +49,9 @@ import { UsersPanel, type ProductionTierPolicy, type ProductionUser } from './co
 import { ApiMcpPanel, type ProductionApiKey } from './components/ApiMcpPanel';
 import { useToastSetter } from './lib/toast';
 import { setInMemoryAuthToken } from './lib/authFetch';
-import {
-  AuditBackupPanel,
-  type ProductionAuditLog,
-  type ProductionBackupFile,
-  type ProductionCronTask,
-} from './components/AuditBackupPanel';
+import { AuditLogsPanel, type ProductionAuditLog } from './components/AuditLogsPanel';
+import { CronTasksPanel, type ProductionCronTask } from './components/CronTasksPanel';
+import { DatabaseBackupsPanel, type ProductionBackupFile } from './components/DatabaseBackupsPanel';
 import {
   LinksPanel,
   type ProductionLinkGroup,
@@ -206,7 +211,9 @@ const SMTP_PRESETS: {
   { id: 'resend', label: 'Resend', host: 'smtp.resend.com', port: 465, encryption: 'ssl', hint: '账号填写 resend，密码填写 Resend API Key' },
 ];
 
-type Tab = 'links' | 'analytics' | 'domains' | 'interstitial' | 'users' | 'api_mcp' | 'audit_cron' | 'settings';
+type Tab = 'links' | 'analytics' | 'domains' | 'interstitial' | 'users' | 'audit' | 'api_mcp' | 'settings';
+type SettingsSubTab = 'general' | 'backups' | 'cron' | 'oauth' | 'security' | 'smtp' | 'api_mcp';
+type ThemeMode = 'system' | 'light' | 'dark';
 
 const PRESETS: { id: InterstitialConfig['preset']; label: string; desc: string; defaults: Partial<InterstitialConfig> }[] = [
   {
@@ -425,6 +432,17 @@ export default function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [activeTab, setActiveTab] = useState<Tab>('links');
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('general');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      const saved = window.localStorage.getItem('wimotek_url_theme');
+      if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+    } catch {
+      // ignore storage access errors
+    }
+    return 'system';
+  });
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
 
   // Pending OAuth onboarding state (bind existing local account or create new local account)
@@ -785,8 +803,31 @@ export default function App() {
   }, [changeEmailCooldown]);
 
   useEffect(() => {
+    const media = window.matchMedia?.('(prefers-color-scheme: dark)');
+    const apply = () => {
+      const isDark = theme === 'dark' || (theme === 'system' && Boolean(media?.matches));
+      document.documentElement.classList.toggle('dark', isDark);
+    };
+    apply();
+    try {
+      window.localStorage.setItem('wimotek_url_theme', theme);
+    } catch {
+      // ignore storage access errors
+    }
+    if (theme === 'system' && media?.addEventListener) {
+      media.addEventListener('change', apply);
+      return () => media.removeEventListener('change', apply);
+    }
+  }, [theme]);
+
+  useEffect(() => {
     if (!user) return;
-    const adminOnlyTabs: Tab[] = ['domains', 'interstitial', 'users', 'audit_cron', 'settings'];
+    const adminOnlyTabs: Tab[] = ['domains', 'interstitial', 'users', 'audit', 'settings'];
+    if (isAdmin && activeTab === 'api_mcp') {
+      setSettingsSubTab('api_mcp');
+      setActiveTab('settings');
+      return;
+    }
     if ((!isAdmin && adminOnlyTabs.includes(activeTab)) || (activeTab === 'api_mcp' && !canUseApiMcp)) {
       setActiveTab('links');
     }
@@ -1111,7 +1152,7 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (!isAdmin && ['domains', 'interstitial', 'users', 'audit_cron', 'settings'].includes(activeTab)) {
+    if (!isAdmin && ['domains', 'interstitial', 'users', 'audit', 'settings'].includes(activeTab)) {
       setActiveTab('links');
     }
   }, [isAdmin, activeTab]);
@@ -2038,86 +2079,200 @@ export default function App() {
     );
   }
 
-  // 5. Authenticated Production Dashboard
+  // 5. Authenticated Production Dashboard (Left Sidebar + Contextual Top Bar Parity)
+  const allNavItems: {
+    id: Tab;
+    label: string;
+    icon: typeof Link2;
+    adminOnly?: boolean;
+    memberApiMcpOnly?: boolean;
+  }[] = [
+    { id: 'links', label: '短链管理', icon: Link2 },
+    { id: 'analytics', label: '统计与 GeoIP', icon: BarChart3 },
+    { id: 'domains', label: '域名与 SEO', icon: Globe, adminOnly: true },
+    { id: 'interstitial', label: '中间页模板', icon: FileCode2, adminOnly: true },
+    { id: 'users', label: '用户与权限', icon: Users, adminOnly: true },
+    { id: 'audit', label: '审计日志', icon: Activity, adminOnly: true },
+    { id: 'api_mcp', label: 'API 与 MCP', icon: Cpu, memberApiMcpOnly: true },
+    { id: 'settings', label: '系统设置', icon: Settings, adminOnly: true },
+  ];
+  const navItems = allNavItems.filter((item) => {
+    if (item.adminOnly && !isAdmin) return false;
+    if (item.memberApiMcpOnly && (isAdmin || !canUseApiMcp)) return false;
+    return true;
+  });
+  const currentNavLabel = navItems.find((i) => i.id === activeTab)?.label || '';
+  const themeLabel = theme === 'system' ? '跟随系统' : theme === 'light' ? '浅色模式' : '深色模式';
+  const toggleTheme = () => {
+    setTheme((prev) => (prev === 'system' ? 'light' : prev === 'light' ? 'dark' : 'system'));
+  };
+  const openAccountSettings = () => {
+    setProfileTab('profile');
+    setMyNickname(user.name || '');
+    setMyNicknameError('');
+    setMyNicknameSuccess('');
+    setNewEmailInput('');
+    setCurrentPasswordInput('');
+    setChangeEmailCode('');
+    setChangeEmailError('');
+    setChangeEmailSuccess('');
+    setChangeEmailHint('');
+    setPwdCurrentInput('');
+    setPwdNewInput('');
+    setPwdConfirmInput('');
+    setPwdError('');
+    setPwdSuccess('');
+    setEditNicknameOpen(true);
+  };
+
   return (
-    <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#090D16] text-slate-900 dark:text-slate-100 flex flex-col">
-      <header className="h-14 px-4 sm:px-6 bg-white dark:bg-[#111827] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
-        <div className="flex items-center gap-3 min-w-0 flex-1">
-          <img src="/logo.svg" alt="wimotek/url" className="w-7 h-7 shrink-0" />
-          <span className="font-semibold text-sm shrink-0">wimotek/url</span>
-          <nav className="flex items-center gap-1 ml-2 text-xs overflow-x-auto no-scrollbar">
-            {[
-              { id: 'links' as Tab, label: '短链管理', icon: Link2, visible: true },
-              { id: 'analytics' as Tab, label: '统计与来源', icon: Globe2, visible: true },
-              { id: 'domains' as Tab, label: '多域名与 SEO', icon: Globe, visible: isAdmin },
-              { id: 'interstitial' as Tab, label: '中间页模板', icon: FileCode2, visible: isAdmin },
-              { id: 'users' as Tab, label: '用户管理', icon: Users, visible: isAdmin },
-              { id: 'api_mcp' as Tab, label: 'API 与 MCP', icon: Cpu, visible: canUseApiMcp },
-              { id: 'audit_cron' as Tab, label: '审计与备份', icon: Activity, visible: isAdmin },
-              { id: 'settings' as Tab, label: '系统 / OAuth', icon: Settings, visible: isAdmin },
-            ]
-              .filter((item) => item.visible)
-              .map((item) => {
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setActiveTab(item.id)}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium whitespace-nowrap ${
-                      activeTab === item.id
-                        ? 'bg-blue-600/10 text-blue-700 dark:text-blue-300'
-                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    <Icon className="w-3.5 h-3.5" />
-                    {item.label}
-                  </button>
-                );
-              })}
-          </nav>
-        </div>
+    <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#090D16] text-slate-900 dark:text-slate-100 flex">
+      {/* Mobile Sidebar Overlay */}
+      {mobileMenuOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-slate-950/50 lg:hidden"
+          onClick={() => setMobileMenuOpen(false)}
+        />
+      )}
 
-        <div className="flex items-center gap-2.5 text-xs shrink-0">
+      {/* Left Sidebar (256px desktop, slide-out drawer on mobile) */}
+      <aside
+        className={`fixed lg:sticky top-0 left-0 z-50 h-screen w-64 shrink-0 bg-white dark:bg-[#111827] border-r border-slate-200 dark:border-slate-800 flex flex-col transition-transform duration-150 ${
+          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
+        }`}
+      >
+        <div className="h-14 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img src="/logo.svg" alt="wimotek/url" className="w-7 h-7 shrink-0" />
+            <span className="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap">
+              wimotek/url
+            </span>
+          </div>
           <button
             type="button"
-            onClick={() => {
-              setProfileTab('profile');
-              setMyNickname(user.name || '');
-              setMyNicknameError('');
-              setMyNicknameSuccess('');
-              setNewEmailInput('');
-              setCurrentPasswordInput('');
-              setChangeEmailCode('');
-              setChangeEmailError('');
-              setChangeEmailSuccess('');
-              setChangeEmailHint('');
-              setPwdCurrentInput('');
-              setPwdNewInput('');
-              setPwdConfirmInput('');
-              setPwdError('');
-              setPwdSuccess('');
-              setEditNicknameOpen(true);
-            }}
-            title={`当前账号：${user.email}（点击进入个人账号设置）`}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-slate-800 dark:text-slate-100"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-label="关闭导航菜单"
+            className="lg:hidden p-1.5 rounded-md text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
           >
-            <span className="font-semibold max-w-[140px] truncate">{user.name || user.email}</span>
-            {isAdmin && <span className="hidden md:inline text-[11px] font-mono text-slate-500">({user.role})</span>}
-            <Pencil className="w-3 h-3 text-slate-400" />
-          </button>
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:text-red-600"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            退出
+            <X className="w-4 h-4" />
           </button>
         </div>
-      </header>
 
-      <main className="flex-1 w-full px-4 sm:px-6 lg:px-8 py-5 sm:py-6 space-y-6">
+        <nav aria-label="主工作区导航" className="flex-1 p-3 space-y-1 overflow-y-auto">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(item.id);
+                  setMobileMenuOpen(false);
+                }}
+                className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-blue-600/10 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/80 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Account Footer */}
+        <div className="p-3 border-t border-slate-200 dark:border-slate-800">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                {user.name || user.email}
+              </div>
+              <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                {user.role} · {user.tier}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleLogout}
+              aria-label="退出登录"
+              title="退出登录"
+              className="p-2 rounded-lg text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Clean Contextual Top Bar */}
+        <header className="sticky top-0 z-30 h-14 px-3 sm:px-6 bg-white/95 dark:bg-[#111827]/95 backdrop-blur-xs border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="打开导航菜单"
+              className="lg:hidden p-2 -ml-1 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="flex items-center gap-2 text-sm min-w-0">
+              <span className="text-slate-500 dark:text-slate-400 hidden sm:inline whitespace-nowrap">
+                wimotek/url
+              </span>
+              <span aria-hidden="true" className="text-slate-300 dark:text-slate-600 hidden sm:inline">
+                /
+              </span>
+              <h1 className="font-semibold text-slate-900 dark:text-slate-50 truncate whitespace-nowrap">
+                {currentNavLabel}
+              </h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={`主题：${themeLabel}`}
+              title={`${themeLabel}（点击切换）`}
+              className="inline-flex items-center justify-center w-8 h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0 transition-colors"
+            >
+              {theme === 'system' ? (
+                <Monitor className="w-4 h-4" />
+              ) : theme === 'dark' ? (
+                <Moon className="w-4 h-4" />
+              ) : (
+                <Sun className="w-4 h-4" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={openAccountSettings}
+              title={`当前账号：${user.email}（点击进入个人账号设置）`}
+              className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <span className="font-semibold max-w-[96px] sm:max-w-[160px] truncate">{user.name || user.email}</span>
+              <Pencil className="w-3 h-3 text-slate-400 shrink-0" />
+            </button>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              aria-label="退出登录"
+              className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:text-red-600 dark:hover:text-red-400 whitespace-nowrap shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">退出</span>
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 w-full p-4 sm:p-6 lg:p-8 space-y-6">
         {/* Links Management (Full Parity: Groups, Quotas, Advanced Fields, Health Check & Batch Actions) */}
         {activeTab === 'links' && (
           <LinksPanel
@@ -2236,15 +2391,11 @@ export default function App() {
           />
         )}
 
-        {/* Audit Logs & Scheduled Database Backups (Admin-Only) */}
-        {activeTab === 'audit_cron' && isAdmin && (
-          <AuditBackupPanel
+        {/* Dedicated Audit Logs & Rolling Archive (Admin-Only) */}
+        {activeTab === 'audit' && isAdmin && (
+          <AuditLogsPanel
             auditLogs={auditData.auditLogs}
-            backups={auditData.backups}
-            cronTasks={auditData.cronTasks}
-            auditRetentionDays={auditData.auditRetentionDays}
-            backupRetentionCount={auditData.backupRetentionCount}
-            dbDriver={auditData.dbDriver}
+            retentionDays={auditData.auditRetentionDays}
             onRefresh={loadWorkspace}
           />
         )}
@@ -2530,34 +2681,112 @@ export default function App() {
           </div>
         )}
 
-        {/* Settings: Reorganized into Clean Sections (Admin-Only) */}
-        {activeTab === 'settings' && isAdmin && settings && (
-          <form onSubmit={handleSaveSettings} className="space-y-6 text-xs">
-            {/* Unified Top Action Bar */}
-            <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] px-5 py-4 flex flex-wrap items-center justify-between gap-4">
-              <div>
-                <h2 className="text-sm font-semibold">系统设置与 OAuth 集成</h2>
-                <p className="text-slate-500 mt-0.5">
-                  OAuth 状态:{' '}
-                  <strong className={settings.oauthEnabled ? 'text-emerald-600' : 'text-amber-600'}>
-                    {settings.oauthEnabled
-                      ? `已连接并启用 (${settings.oauthSecretHint || '••••'})`
-                      : '未连接 · 未启用'}
-                  </strong>{' '}
-                  · 已拦截异常请求: {settings.blockedRequestsCount}
-                </p>
-              </div>
-              <div className="flex items-center gap-3">
-                {isAdmin && (
-                  <button type="submit" className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium whitespace-nowrap shrink-0">
+        {/* Settings: Unified 7-Sub-Tab Structure (Admin-Only) */}
+        {activeTab === 'settings' && isAdmin && settings && (() => {
+          const isConfigFormTab =
+            settingsSubTab === 'general' ||
+            settingsSubTab === 'oauth' ||
+            settingsSubTab === 'security' ||
+            settingsSubTab === 'smtp';
+          const settingsSubTabs: Array<{ id: SettingsSubTab; label: string; icon: typeof Globe }> = [
+            { id: 'general', label: '基础与路由', icon: Globe },
+            { id: 'backups', label: '数据库备份', icon: Database },
+            { id: 'cron', label: '计划任务', icon: CalendarClock },
+            { id: 'oauth', label: 'OAuth 登录', icon: KeyRound },
+            { id: 'security', label: '安全与防刷', icon: Shield },
+            { id: 'smtp', label: 'SMTP 邮件', icon: Mail },
+            { id: 'api_mcp', label: 'API 与 MCP', icon: Cpu },
+          ];
+          return (
+          <div className="space-y-5 text-xs">
+            {/* Unified Header & Sub-Tab Navigation */}
+            <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] overflow-hidden">
+              <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">系统设置</h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    DB: {auditData.dbDriver} · OAuth:{' '}
+                    <span
+                      className={
+                        settings.oauthEnabled
+                          ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                          : 'text-amber-600 dark:text-amber-400 font-semibold'
+                      }
+                    >
+                      {settings.oauthEnabled ? `已连接 (${settings.oauthSecretHint || '••••'})` : '未连接'}
+                    </span>{' '}
+                    · 已拦截异常请求: {settings.blockedRequestsCount}
+                  </p>
+                </div>
+                {isConfigFormTab && (
+                  <button
+                    type="submit"
+                    form="prod-settings-form"
+                    className="px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-700 text-white whitespace-nowrap shrink-0"
+                  >
                     保存配置
                   </button>
                 )}
               </div>
+
+              <nav aria-label="系统设置子分类" className="px-3 py-2 flex items-center gap-1 overflow-x-auto bg-slate-50/70 dark:bg-slate-900/40">
+                {settingsSubTabs.map((tab) => {
+                  const Icon = tab.icon;
+                  const active = settingsSubTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setSettingsSubTab(tab.id)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-blue-600/10 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-200/60 dark:hover:bg-slate-800/70'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5 shrink-0" />
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </nav>
             </div>
 
+            {settingsSubTab === 'backups' && (
+              <DatabaseBackupsPanel
+                dbDriver={auditData.dbDriver}
+                backupRetentionCount={auditData.backupRetentionCount}
+                backups={auditData.backups}
+                onRefresh={loadWorkspace}
+              />
+            )}
+
+            {settingsSubTab === 'cron' && (
+              <CronTasksPanel
+                cronTasks={auditData.cronTasks}
+                backupRetentionCount={auditData.backupRetentionCount}
+                auditRetentionDays={auditData.auditRetentionDays}
+                onRefresh={loadWorkspace}
+              />
+            )}
+
+            {settingsSubTab === 'api_mcp' && (
+              <ApiMcpPanel
+                apiKeys={apiKeys}
+                issuerUrl={settings.issuerUrl || window.location.origin}
+                isAdmin={isAdmin}
+                onRefresh={loadWorkspace}
+              />
+            )}
+
+            <form
+              id="prod-settings-form"
+              onSubmit={handleSaveSettings}
+              className={isConfigFormTab ? 'space-y-6 text-xs' : 'hidden'}
+            >
+
             {/* Section 1: System Basics & Root Path Routing */}
-            <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4">
+            <section className={settingsSubTab === 'general' ? 'bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4' : 'hidden'}>
               <div className="flex items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
                 <Globe className="w-4 h-4 text-blue-600 shrink-0" />
                 <div>
@@ -2619,7 +2848,7 @@ export default function App() {
             </section>
 
             {/* Section 2: wimotek/Oauth Unified Authentication */}
-            <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4">
+            <section className={settingsSubTab === 'oauth' ? 'bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4' : 'hidden'}>
               <div className="flex items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
                 <Lock className="w-4 h-4 text-blue-600 shrink-0" />
                 <div>
@@ -2831,7 +3060,7 @@ export default function App() {
             </section>
 
             {/* Section 3: Anti-Bot Verification & Rate-Limit Protection */}
-            <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4">
+            <section className={settingsSubTab === 'security' ? 'bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4' : 'hidden'}>
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
                 <div className="flex items-center gap-2">
                   <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0" />
@@ -2962,8 +3191,8 @@ export default function App() {
               </div>
             </section>
 
-            {/* Section 4: Automatic URL Health Check (Anti-Stall & Invalid Marking) */}
-            <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4">
+            {/* Section 4: Automatic URL Health Check (Integrated under 基础与路由) */}
+            <section className={settingsSubTab === 'general' ? 'bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4' : 'hidden'}>
               <div className="flex items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
                 <Activity className="w-4 h-4 text-amber-600 shrink-0" />
                 <div>
@@ -3024,7 +3253,7 @@ export default function App() {
             </section>
 
             {/* Section 5: User Registration & Email Verification (SMTP) */}
-            <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4">
+            <section className={settingsSubTab === 'smtp' ? 'bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4' : 'hidden'}>
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
                 <div className="flex items-center gap-2">
                   <Mail className="w-4 h-4 text-blue-600 shrink-0" />
@@ -3182,9 +3411,12 @@ export default function App() {
                 </button>
               </div>
             </section>
-          </form>
-        )}
-      </main>
+            </form>
+          </div>
+          );
+        })()}
+        </main>
+      </div>
 
       {/* Personal Account Settings Modal (Nickname + Email Change with Verification + Password Change) */}
       {editNicknameOpen && (

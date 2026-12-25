@@ -433,13 +433,9 @@ export function DomainsPanel({
                       type="button"
                       disabled={deleteDisabled}
                       onClick={() => {
-                        if (d.linkCount > 0) {
-                          setDeleteTarget(d);
-                          const fallback = domains.find((x) => x.id !== d.id && x.enabled !== false)?.host || '';
-                          setMigrateTo(fallback);
-                        } else {
-                          handleDeleteDomain(d);
-                        }
+                        setDeleteTarget(d);
+                        const fallback = domains.find((x) => x.id !== d.id && x.enabled !== false)?.host || '';
+                        setMigrateTo(fallback);
                       }}
                       title={deleteTitle}
                       aria-label={`删除域名 ${d.host}`}
@@ -530,32 +526,50 @@ export function DomainsPanel({
       {deleteTarget && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
           <div className="w-full max-w-md bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4">
-            <h3 className="text-sm font-semibold">删除域名 {deleteTarget.host}</h3>
-            <p className="text-slate-500">该域名下仍有 {deleteTarget.linkCount} 条短链接。请选择迁移目标域名或连同短链一起删除：</p>
-            <select
-              value={migrateTo}
-              onChange={(e) => setMigrateTo(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-mono"
-            >
-              {migrationTargets.map((x) => (
-                <option key={x.id} value={x.host}>
-                  迁移至 {x.host}
-                </option>
-              ))}
-            </select>
-            <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setDeleteTarget(null)} className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700">
-                取消
-              </button>
-              <button type="button" onClick={() => handleDeleteDomain(deleteTarget, true)} className="px-3 py-1.5 rounded-lg bg-red-600 text-white">
-                强制一并删除
-              </button>
-              {migrateTo && (
-                <button type="button" onClick={() => handleDeleteDomain(deleteTarget, false, migrateTo)} className="px-3 py-1.5 rounded-lg bg-blue-600 text-white">
-                  迁移短链并删除
-                </button>
-              )}
-            </div>
+            <h3 className="text-sm font-semibold">确认删除域名 {deleteTarget.host}</h3>
+            {deleteTarget.linkCount > 0 ? (
+              <>
+                <p className="text-slate-500">该域名下仍有 {deleteTarget.linkCount} 条短链接。请选择迁移目标域名或连同短链一起删除：</p>
+                <select
+                  value={migrateTo}
+                  onChange={(e) => setMigrateTo(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-mono"
+                >
+                  {migrationTargets.map((x) => (
+                    <option key={x.id} value={x.host}>
+                      迁移至 {x.host}
+                    </option>
+                  ))}
+                </select>
+                <div className="flex justify-end gap-2">
+                  <button type="button" onClick={() => setDeleteTarget(null)} className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700">
+                    取消
+                  </button>
+                  <button type="button" onClick={() => handleDeleteDomain(deleteTarget, true)} className="px-3 py-1.5 rounded-lg bg-red-600 text-white">
+                    强制一并删除
+                  </button>
+                  {migrateTo && (
+                    <button type="button" onClick={() => handleDeleteDomain(deleteTarget, false, migrateTo)} className="px-3 py-1.5 rounded-lg bg-blue-600 text-white">
+                      迁移短链并删除
+                    </button>
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="text-slate-500 leading-relaxed">
+                  确定要永久删除域名 <strong className="font-mono text-slate-900 dark:text-slate-100">{deleteTarget.host}</strong> 吗？删除后无法恢复。
+                </p>
+                <div className="flex justify-end gap-2">
+                  <button type="button" onClick={() => setDeleteTarget(null)} className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700">
+                    取消
+                  </button>
+                  <button type="button" onClick={() => handleDeleteDomain(deleteTarget, false)} className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-medium">
+                    确认删除
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

@@ -471,6 +471,11 @@ export function LinksPanel({
   const [groupBusy, setGroupBusy] = useState(false);
   const [groupError, setGroupError] = useState('');
 
+  // Delete confirmation modals (prevent accidental single-click deletion)
+  const [pendingDeleteLink, setPendingDeleteLink] = useState<ProductionShortLink | null>(null);
+  const [pendingDeleteGroup, setPendingDeleteGroup] = useState<ProductionLinkGroup | null>(null);
+  const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
+
   // Edit link modal
   const [editLink, setEditLink] = useState<ProductionShortLink | null>(null);
   const [editTarget, setEditTarget] = useState('');
@@ -1510,13 +1515,7 @@ export function LinksPanel({
           <button
             type="button"
             disabled={batchBusy}
-            onClick={() =>
-              runBatchAction(
-                { action: 'delete' },
-                (d) =>
-                  `已删除 ${d.affected} 条短链${Number(d.skippedProtected) > 0 ? `（跳过 ${d.skippedProtected} 条已锁定短链）` : ''}`
-              )
-            }
+            onClick={() => setConfirmBatchDelete(true)}
             className="px-2.5 py-1 rounded border border-red-300 dark:border-red-800 bg-white dark:bg-slate-900 text-red-600 font-medium"
           >
             批量删除
@@ -1699,7 +1698,7 @@ export function LinksPanel({
                     <button
                       type="button"
                       disabled={l.isSystemProtected || busyLinkId === l.id}
-                      onClick={() => handleDeleteLink(l)}
+                      onClick={() => setPendingDeleteLink(l)}
                       title={l.isSystemProtected ? '已锁定防删除，请先解锁' : '删除短链'}
                       className="p-1.5 text-slate-500 hover:text-red-600 disabled:opacity-30 disabled:cursor-not-allowed"
                     >
@@ -1938,7 +1937,7 @@ export function LinksPanel({
                             <button
                               type="button"
                               disabled={groupBusy}
-                              onClick={() => handleDeleteGroup(g.id)}
+                              onClick={() => setPendingDeleteGroup(g)}
                               aria-label={`删除分组 ${g.name}`}
                               title="删除分组（子分组将自动上移）"
                               className="p-1.5 rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400"
@@ -2233,6 +2232,140 @@ export function LinksPanel({
                   {statsModal.recentClicks.length === 0 && <div className="text-slate-400">暂无最近点击明细。</div>}
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Delete Single Link Confirmation Modal */}
+      {pendingDeleteLink && (
+        <div className="fixed inset-0 z-[60] bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4 shadow-xl text-xs">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">确认删除短链</h3>
+              <button
+                type="button"
+                onClick={() => setPendingDeleteLink(null)}
+                aria-label="关闭弹窗"
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+              确定要永久删除短链{' '}
+              <code className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                /{formatShortPath(pendingDeleteLink.prefix, pendingDeleteLink.slug)}
+              </code>
+              （{pendingDeleteLink.domain || projectDomain}）吗？删除后该短链将立即失效且无法恢复。
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteLink(null)}
+                className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = pendingDeleteLink;
+                  setPendingDeleteLink(null);
+                  void handleDeleteLink(target);
+                }}
+                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white font-medium"
+              >
+                确认删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Batch Delete Links Confirmation Modal */}
+      {confirmBatchDelete && (
+        <div className="fixed inset-0 z-[60] bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4 shadow-xl text-xs">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">确认批量删除短链</h3>
+              <button
+                type="button"
+                onClick={() => setConfirmBatchDelete(false)}
+                aria-label="关闭弹窗"
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+              确定要永久删除已选中的 <strong className="font-mono text-red-600 dark:text-red-400">{selectedIds.length}</strong> 条短链吗？已锁定防删除的短链将被自动跳过，其余记录删除后无法恢复。
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmBatchDelete(false)}
+                className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={batchBusy}
+                onClick={() => {
+                  setConfirmBatchDelete(false);
+                  void runBatchAction(
+                    { action: 'delete' },
+                    (d) =>
+                      `已删除 ${d.affected} 条短链${Number(d.skippedProtected) > 0 ? `（跳过 ${d.skippedProtected} 条已锁定短链）` : ''}`
+                  );
+                }}
+                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white font-medium disabled:opacity-60"
+              >
+                确认批量删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Group Confirmation Modal */}
+      {pendingDeleteGroup && (
+        <div className="fixed inset-0 z-[60] bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4 shadow-xl text-xs">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">确认删除分组</h3>
+              <button
+                type="button"
+                onClick={() => setPendingDeleteGroup(null)}
+                aria-label="关闭弹窗"
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+              确定要删除分组 <strong className="text-slate-900 dark:text-slate-100">{pendingDeleteGroup.name}</strong> 吗？其下的子分组将自动上移，关联短链不会被删除。
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteGroup(null)}
+                className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={groupBusy}
+                onClick={() => {
+                  const targetId = pendingDeleteGroup.id;
+                  setPendingDeleteGroup(null);
+                  void handleDeleteGroup(targetId);
+                }}
+                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white font-medium disabled:opacity-60"
+              >
+                确认删除
+              </button>
             </div>
           </div>
         </div>

@@ -1544,7 +1544,7 @@ export default function App() {
                   setDriver(val);
                   setDsn(val === 'sqlite3' ? '/data/wimotek_url.db' : 'user:pass@tcp(127.0.0.1:3306)/wimotek_url');
                 }}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                className="ergonomic-input px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
               >
                 <option value="sqlite3">SQLite3 (WAL + 并发写锁)</option>
                 <option value="mysql">MySQL 8.0+</option>
@@ -1553,7 +1553,7 @@ export default function App() {
 
             <label className="block space-y-1">
               <span className="font-medium">数据库 DSN</span>
-              <input value={dsn} onChange={(e) => setDsn(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-mono text-xs" />
+              <input value={dsn} onChange={(e) => setDsn(e.target.value)} className="ergonomic-input px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-mono text-xs" />
             </label>
 
             <button type="button" onClick={handleTestDb} className="justify-self-start px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800">
@@ -1565,27 +1565,27 @@ export default function App() {
               <span>启用 Redis 缓存（不勾选将自动使用内置 SQL 缓存）</span>
             </label>
             {redisEnabled && (
-              <input value={redisAddr} onChange={(e) => setRedisAddr(e.target.value)} placeholder="127.0.0.1:6379" className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-mono text-xs" />
+              <input value={redisAddr} onChange={(e) => setRedisAddr(e.target.value)} placeholder="127.0.0.1:6379" className="ergonomic-input px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-mono text-xs" />
             )}
 
             <label className="block space-y-1">
               <span className="font-medium">站点外部访问地址 (Issuer URL)</span>
-              <input value={issuerUrl} onChange={(e) => setIssuerUrl(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent" />
+              <input value={issuerUrl} onChange={(e) => setIssuerUrl(e.target.value)} className="ergonomic-input px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent" />
             </label>
 
             <label className="block space-y-1">
               <span className="font-medium">受保护的管理入口路径</span>
-              <input value={adminPath} onChange={(e) => setAdminPath(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-mono text-xs" />
+              <input value={adminPath} onChange={(e) => setAdminPath(e.target.value)} className="ergonomic-input px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-mono text-xs" />
             </label>
 
             <label className="block space-y-1">
               <span className="font-medium">超级管理员邮箱</span>
-              <input type="email" required value={adminEmail} onChange={(e) => setAdminEmail(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent" />
+              <input type="email" required value={adminEmail} onChange={(e) => setAdminEmail(e.target.value)} className="ergonomic-input px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent" />
             </label>
 
             <label className="block space-y-1">
               <span className="font-medium">超级管理员密码（至少 8 位）</span>
-              <input type="password" required minLength={8} value={adminPassword} onChange={(e) => setAdminPassword(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent" />
+              <input type="password" required minLength={8} value={adminPassword} onChange={(e) => setAdminPassword(e.target.value)} className="ergonomic-input px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent" />
             </label>
           </div>
 
@@ -2323,31 +2323,31 @@ export default function App() {
                         </button>
                       )}
                     </div>
-                    <div className="grid grid-cols-3 gap-2">
-                      <label className="space-y-1">
+                    <div className="grid grid-cols-1 gap-3">
+                      <label className="block space-y-1">
                         <span>倒计时(秒)</span>
-                        <input type="number" min={0} max={15} disabled={!isAdmin} value={interstitial.countdown_seconds} onChange={(e) => setInterstitial({ ...interstitial, countdown_seconds: Number(e.target.value) })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
+                        <input type="number" min={0} max={15} disabled={!isAdmin} value={interstitial.countdown_seconds} onChange={(e) => setInterstitial({ ...interstitial, countdown_seconds: Number(e.target.value) })} className="ergonomic-input px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
                       </label>
-                      <label className="space-y-1">
+                      <label className="block space-y-1">
                         <span>品牌名称</span>
-                        <input disabled={!isAdmin} value={interstitial.brand_name} onChange={(e) => setInterstitial({ ...interstitial, brand_name: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                        <input disabled={!isAdmin} value={interstitial.brand_name} onChange={(e) => setInterstitial({ ...interstitial, brand_name: e.target.value })} className="ergonomic-input px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
                       </label>
-                      <label className="space-y-1">
+                      <label className="block space-y-1">
                         <span>主色调</span>
-                        <input disabled={!isAdmin} value={interstitial.primary_color} onChange={(e) => setInterstitial({ ...interstitial, primary_color: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
+                        <input disabled={!isAdmin} value={interstitial.primary_color} onChange={(e) => setInterstitial({ ...interstitial, primary_color: e.target.value })} className="ergonomic-input px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
                       </label>
                     </div>
                     <label className="block space-y-1">
                       <span>主标题</span>
-                      <input disabled={!isAdmin} value={interstitial.headline} onChange={(e) => setInterstitial({ ...interstitial, headline: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                      <input disabled={!isAdmin} value={interstitial.headline} onChange={(e) => setInterstitial({ ...interstitial, headline: e.target.value })} className="ergonomic-input px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
                     </label>
                     <label className="block space-y-1">
                       <span>副标题</span>
-                      <input disabled={!isAdmin} value={interstitial.subtitle} onChange={(e) => setInterstitial({ ...interstitial, subtitle: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                      <input disabled={!isAdmin} value={interstitial.subtitle} onChange={(e) => setInterstitial({ ...interstitial, subtitle: e.target.value })} className="ergonomic-input px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
                     </label>
                     <label className="block space-y-1">
                       <span>安全提示 / 公告</span>
-                      <input disabled={!isAdmin} value={interstitial.safety_tip} onChange={(e) => setInterstitial({ ...interstitial, safety_tip: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                      <input disabled={!isAdmin} value={interstitial.safety_tip} onChange={(e) => setInterstitial({ ...interstitial, safety_tip: e.target.value })} className="ergonomic-input px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
                     </label>
                     <label className="inline-flex items-center gap-2 pt-1">
                       <input type="checkbox" disabled={!isAdmin} checked={interstitial.use_custom_html} onChange={(e) => setInterstitial({ ...interstitial, use_custom_html: e.target.checked })} />
@@ -2449,36 +2449,36 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="space-y-1">
+                    <div className="grid grid-cols-1 gap-3">
+                      <label className="block space-y-1">
                         <span>品牌名称</span>
-                        <input disabled={!isAdmin} value={invalidInterstitial.brand_name} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, brand_name: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                        <input disabled={!isAdmin} value={invalidInterstitial.brand_name} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, brand_name: e.target.value })} className="ergonomic-input px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
                       </label>
-                      <label className="space-y-1">
+                      <label className="block space-y-1">
                         <span>主色调</span>
-                        <input disabled={!isAdmin} value={invalidInterstitial.primary_color} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, primary_color: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
+                        <input disabled={!isAdmin} value={invalidInterstitial.primary_color} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, primary_color: e.target.value })} className="ergonomic-input px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
                       </label>
                     </div>
                     <label className="block space-y-1">
                       <span>主标题（提示目标网址异常）</span>
-                      <input disabled={!isAdmin} value={invalidInterstitial.headline} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, headline: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                      <input disabled={!isAdmin} value={invalidInterstitial.headline} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, headline: e.target.value })} className="ergonomic-input px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
                     </label>
                     <label className="block space-y-1">
                       <span>详细说明文案</span>
-                      <textarea rows={2} disabled={!isAdmin} value={invalidInterstitial.subtitle} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, subtitle: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                      <textarea rows={2} disabled={!isAdmin} value={invalidInterstitial.subtitle} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, subtitle: e.target.value })} className="ergonomic-input px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
                     </label>
                     <label className="block space-y-1">
                       <span>待恢复状态提示栏</span>
-                      <input disabled={!isAdmin} value={invalidInterstitial.status_note} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, status_note: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                      <input disabled={!isAdmin} value={invalidInterstitial.status_note} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, status_note: e.target.value })} className="ergonomic-input px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
                     </label>
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="space-y-1">
+                    <div className="grid grid-cols-1 gap-3">
+                      <label className="block space-y-1">
                         <span>重试按钮文案</span>
-                        <input disabled={!isAdmin} value={invalidInterstitial.retry_text} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, retry_text: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                        <input disabled={!isAdmin} value={invalidInterstitial.retry_text} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, retry_text: e.target.value })} className="ergonomic-input px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
                       </label>
-                      <label className="space-y-1">
+                      <label className="block space-y-1">
                         <span>底部联系 / 客服提示</span>
-                        <input disabled={!isAdmin} value={invalidInterstitial.support_contact} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, support_contact: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                        <input disabled={!isAdmin} value={invalidInterstitial.support_contact} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, support_contact: e.target.value })} className="ergonomic-input px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
                       </label>
                     </div>
 
@@ -2595,7 +2595,7 @@ export default function App() {
                       value={settings.rootRedirectUrl}
                       onChange={(e) => setSettings({ ...settings, rootRedirectUrl: e.target.value })}
                       placeholder="https://wimotek.com"
-                      className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                      className="ergonomic-input px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                     />
                   </label>
                 )}
@@ -2609,7 +2609,7 @@ export default function App() {
                     value={settings.adminPath}
                     onChange={(e) => setSettings({ ...settings, adminPath: e.target.value })}
                     placeholder="/admin"
-                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="ergonomic-input px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   />
                   <span className="block text-[11px] text-slate-500">
                     修改后旧入口（如 /admin）将立即返回 404，仅新路径可进入管理后台；服务启动日志亦会打印当前入口路径备查。
@@ -2693,7 +2693,7 @@ export default function App() {
                     disabled={!isAdmin}
                     value={settings.oauthIssuerUrl}
                     onChange={(e) => setSettings({ ...settings, oauthIssuerUrl: e.target.value })}
-                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="ergonomic-input px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   />
                 </label>
 
@@ -2703,7 +2703,7 @@ export default function App() {
                     disabled={!isAdmin}
                     value={settings.oauthClientId}
                     onChange={(e) => setSettings({ ...settings, oauthClientId: e.target.value })}
-                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="ergonomic-input px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   />
                 </label>
 
@@ -2711,7 +2711,7 @@ export default function App() {
                   <label htmlFor="prod-oauth-secret" className="text-slate-600 dark:text-slate-400 block">
                     OAuth Client Secret（留空保持已配置密钥不变）
                   </label>
-                  <div className="relative">
+                  <div className="relative ergonomic-input">
                     <input
                       id="prod-oauth-secret"
                       type={showClientSecret ? 'text' : 'password'}
@@ -2740,7 +2740,7 @@ export default function App() {
                     value={settings.oauthRedirectUri}
                     onChange={(e) => setSettings({ ...settings, oauthRedirectUri: e.target.value })}
                     placeholder="https://wimotek.com/auth/callback"
-                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="ergonomic-input px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   />
                 </label>
 
@@ -2759,7 +2759,7 @@ export default function App() {
                         oauthAutoRedirect: nextMode === 'direct_redirect',
                       });
                     }}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="ergonomic-input px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   >
                     <option value="local_button">模式 B (local_button)：本地登录页 + wimotek/Oauth 按钮（退出直接回到登录页）</option>
                     <option value="direct_redirect">模式 A (direct_redirect)：未登录直接跳转 wimotek/Oauth（退出进入静态 /logged-out 防死循环）</option>
@@ -2804,7 +2804,7 @@ export default function App() {
                       <p className="text-[11px] text-slate-500">
                         用途：校验 wimotek/Oauth 认证中心主动推送给本服务的用户封禁通知（POST /webhooks/oauth-events 的 user.banned 事件，请求头 X-Wimotek-Signature-256），以便立即踢下线。未启用 Webhook 推送时留空即可（留空默认复用 Client Secret）。
                       </p>
-                      <div className="relative max-w-xl">
+                      <div className="relative ergonomic-input">
                         <input
                           id="prod-webhook-secret"
                           type={showWebhookSecret ? 'text' : 'password'}
@@ -2850,7 +2850,7 @@ export default function App() {
                     disabled={!isAdmin}
                     value={settings.antiBotMode}
                     onChange={(e) => setSettings({ ...settings, antiBotMode: e.target.value as SettingsState['antiBotMode'] })}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="ergonomic-input px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   >
                     <option value="builtin">内置防AI验证（矢量扭曲图形 + SHA-256 算力 + 失败触发滑块 + IP绑定）</option>
                     <option value="turnstile">Cloudflare Turnstile（需同时配置 Site Key 与 Secret Key）</option>
@@ -2869,7 +2869,7 @@ export default function App() {
                         value={settings.turnstileSiteKey || ''}
                         onChange={(e) => setSettings({ ...settings, turnstileSiteKey: e.target.value })}
                         placeholder="0x4AAAAAAA..."
-                        className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                        className="ergonomic-input px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                       />
                     </label>
 
@@ -2890,7 +2890,7 @@ export default function App() {
                             : '未配置'}
                         </span>
                       </div>
-                      <div className="relative">
+                      <div className="relative ergonomic-input">
                         <input
                           type={showTurnstileSecret ? 'text' : 'password'}
                           autoComplete="new-password"
@@ -2922,7 +2922,7 @@ export default function App() {
                 )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <label className="space-y-1">
                   <span className="text-slate-600 dark:text-slate-400">登录最大失败次数</span>
                   <input
@@ -2932,7 +2932,7 @@ export default function App() {
                     disabled={!isAdmin}
                     value={settings.loginRateLimitMax}
                     onChange={(e) => setSettings({ ...settings, loginRateLimitMax: Number(e.target.value) })}
-                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="ergonomic-input px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   />
                 </label>
                 <label className="space-y-1">
@@ -2944,7 +2944,7 @@ export default function App() {
                     disabled={!isAdmin}
                     value={settings.loginRateLimitWindowMin}
                     onChange={(e) => setSettings({ ...settings, loginRateLimitWindowMin: Number(e.target.value) })}
-                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="ergonomic-input px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   />
                 </label>
                 <label className="space-y-1">
@@ -2956,7 +2956,7 @@ export default function App() {
                     disabled={!isAdmin}
                     value={settings.redirectRateLimitPerMin}
                     onChange={(e) => setSettings({ ...settings, redirectRateLimitPerMin: Number(e.target.value) })}
-                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="ergonomic-input px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   />
                 </label>
               </div>
@@ -2974,7 +2974,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-start">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
                 <label className="flex items-start gap-2.5 p-3 rounded-lg border border-slate-200 dark:border-slate-800 cursor-pointer">
                   <input
                     type="checkbox"
@@ -3002,25 +3002,25 @@ export default function App() {
                     <span className="block text-slate-500 mt-0.5">新增或更新目标网址后后台异步探测</span>
                   </span>
                 </label>
-
-                <label className="space-y-1">
-                  <span className="text-slate-600 dark:text-slate-400">单次探测超时时间 (秒, 2-15)</span>
-                  <input
-                    type="number"
-                    min={2}
-                    max={15}
-                    disabled={!isAdmin}
-                    value={settings.healthCheckTimeoutSec ?? 5}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        healthCheckTimeoutSec: Math.min(15, Math.max(2, Number(e.target.value) || 5)),
-                      })
-                    }
-                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
-                  />
-                </label>
               </div>
+
+              <label className="block space-y-1">
+                <span className="text-slate-600 dark:text-slate-400">单次探测超时时间 (秒, 2-15)</span>
+                <input
+                  type="number"
+                  min={2}
+                  max={15}
+                  disabled={!isAdmin}
+                  value={settings.healthCheckTimeoutSec ?? 5}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      healthCheckTimeoutSec: Math.min(15, Math.max(2, Number(e.target.value) || 5)),
+                    })
+                  }
+                  className="ergonomic-input px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                />
+              </label>
             </section>
 
             {/* Section 5: User Registration & Email Verification (SMTP) */}
@@ -3068,7 +3068,7 @@ export default function App() {
                 {smtpPresetHint && <p className="text-[11px] text-blue-600 dark:text-blue-400">{smtpPresetHint}</p>}
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <label className="space-y-1">
                   <span className="text-slate-600 dark:text-slate-400">SMTP 服务器地址</span>
                   <input
@@ -3076,7 +3076,7 @@ export default function App() {
                     value={settings.smtpHost || ''}
                     onChange={(e) => setSettings({ ...settings, smtpHost: e.target.value })}
                     placeholder="smtp.qq.com / smtp.resend.com"
-                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="ergonomic-input px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   />
                 </label>
                 <label className="space-y-1">
@@ -3089,7 +3089,7 @@ export default function App() {
                       const defaultPort = enc === 'ssl' ? 465 : enc === 'none' ? 25 : 587;
                       setSettings({ ...settings, smtpEncryption: enc, smtpPort: defaultPort });
                     }}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="ergonomic-input px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   >
                     <option value="starttls">STARTTLS（推荐 587）</option>
                     <option value="ssl">SSL / TLS（推荐 465）</option>
@@ -3103,7 +3103,7 @@ export default function App() {
                     disabled={!isAdmin}
                     value={settings.smtpPort ?? 587}
                     onChange={(e) => setSettings({ ...settings, smtpPort: Number(e.target.value) || 587 })}
-                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="ergonomic-input px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   />
                 </label>
                 <label className="space-y-1">
@@ -3113,12 +3113,12 @@ export default function App() {
                     value={settings.smtpUsername || ''}
                     onChange={(e) => setSettings({ ...settings, smtpUsername: e.target.value })}
                     placeholder="noreply@wimotek.com"
-                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="ergonomic-input px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   />
                 </label>
                 <div className="space-y-1">
                   <label htmlFor="prod-smtp-pass" className="text-slate-600 dark:text-slate-400 block">SMTP 授权码 / 密码</label>
-                  <div className="relative">
+                  <div className="relative ergonomic-input">
                     <input
                       id="prod-smtp-pass"
                       type={showSmtpPassword ? 'text' : 'password'}
@@ -3146,17 +3146,17 @@ export default function App() {
                     value={settings.smtpFromName || 'wimotek/url'}
                     onChange={(e) => setSettings({ ...settings, smtpFromName: e.target.value })}
                     placeholder="wimotek/url"
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="ergonomic-input px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   />
                 </label>
-                <label className="space-y-1 md:col-span-2 lg:col-span-3">
+                <label className="space-y-1 md:col-span-2">
                   <span className="text-slate-600 dark:text-slate-400">发件人邮箱地址 (From)</span>
                   <input
                     disabled={!isAdmin}
                     value={settings.smtpFrom || ''}
                     onChange={(e) => setSettings({ ...settings, smtpFrom: e.target.value })}
                     placeholder="noreply@wimotek.com（留空则默认使用 SMTP 账号）"
-                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="ergonomic-input px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   />
                 </label>
               </div>
@@ -3169,7 +3169,7 @@ export default function App() {
                   value={smtpTestEmail}
                   onChange={(e) => setSmtpTestEmail(e.target.value)}
                   placeholder={`测试收件邮箱（默认 ${user.email}）`}
-                  className="flex-1 min-w-[220px] px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  className="ergonomic-input px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                 />
                 <button
                   type="button"

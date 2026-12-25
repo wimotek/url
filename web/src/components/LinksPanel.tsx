@@ -12,6 +12,7 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -27,7 +28,83 @@ export interface ProductionLinkGroup {
   id: string;
   name: string;
   description?: string;
+  parentId?: string | null;
+  sortOrder?: number;
   createdAt: string;
+}
+
+interface FlattenedProductionGroup extends ProductionLinkGroup {
+  depth: number;
+  fullPath: string;
+  indentedLabel: string;
+}
+
+function getGroupDescendantIds(groups: ProductionLinkGroup[], rootId: string): string[] {
+  const result: string[] = [];
+  const visited = new Set<string>();
+  const stack = [rootId];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (visited.has(current)) continue;
+    visited.add(current);
+    for (const g of groups) {
+      if ((g.parentId || null) === current && !visited.has(g.id)) {
+        result.push(g.id);
+        stack.push(g.id);
+      }
+    }
+  }
+  return result;
+}
+
+function getGroupPathName(groups: ProductionLinkGroup[], groupId: string | null | undefined): string {
+  if (!groupId) return '';
+  const byId = new Map(groups.map((g) => [g.id, g]));
+  const parts: string[] = [];
+  const visited = new Set<string>();
+  let cur = byId.get(groupId);
+  while (cur && !visited.has(cur.id)) {
+    visited.add(cur.id);
+    parts.unshift(cur.name);
+    cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+  }
+  return parts.join(' / ');
+}
+
+function flattenGroupTree(groups: ProductionLinkGroup[]): FlattenedProductionGroup[] {
+  const idSet = new Set(groups.map((g) => g.id));
+  const childrenMap = new Map<string, ProductionLinkGroup[]>();
+  const roots: ProductionLinkGroup[] = [];
+  for (const g of groups) {
+    const pid = g.parentId && idSet.has(g.parentId) && g.parentId !== g.id ? g.parentId : null;
+    if (!pid) {
+      roots.push(g);
+    } else {
+      const list = childrenMap.get(pid) || [];
+      list.push(g);
+      childrenMap.set(pid, list);
+    }
+  }
+  const sortFn = (a: ProductionLinkGroup, b: ProductionLinkGroup) =>
+    (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.name.localeCompare(b.name, 'zh-CN');
+  const out: FlattenedProductionGroup[] = [];
+  const visited = new Set<string>();
+  function walk(node: ProductionLinkGroup, depth: number, parentPath: string) {
+    if (visited.has(node.id)) return;
+    visited.add(node.id);
+    const fullPath = parentPath ? `${parentPath} / ${node.name}` : node.name;
+    const prefix = depth > 0 ? `${'　'.repeat(depth - 1)}└─ ` : '';
+    out.push({ ...node, depth, fullPath, indentedLabel: `${prefix}${node.name}` });
+    const children = (childrenMap.get(node.id) || []).sort(sortFn);
+    for (const child of children) {
+      walk(child, depth + 1, fullPath);
+    }
+  }
+  for (const r of roots.sort(sortFn)) walk(r, 0, '');
+  for (const g of groups) {
+    if (!visited.has(g.id)) walk(g, 0, '');
+  }
+  return out;
 }
 
 export interface ProductionShortLink {
@@ -382,10 +459,15 @@ export function LinksPanel({
   const [batchTtl, setBatchTtl] = useState(300);
   const [batchBusy, setBatchBusy] = useState(false);
 
-  // Group manager modal
+  // Group manager modal (multi-level tree)
   const [showGroupModal, setShowGroupModal] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
   const [newGroupDesc, setNewGroupDesc] = useState('');
+  const [newGroupParentId, setNewGroupParentId] = useState('');
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
+  const [editGroupName, setEditGroupName] = useState('');
+  const [editGroupDesc, setEditGroupDesc] = useState('');
+  const [editGroupParentId, setEditGroupParentId] = useState('');
   const [groupBusy, setGroupBusy] = useState(false);
   const [groupError, setGroupError] = useState('');
 
@@ -448,8 +530,14 @@ export function LinksPanel({
     return Array.from(map.entries());
   }, [links]);
 
+  const flattenedGroups = useMemo(() => flattenGroupTree(groups), [groups]);
+
   const filteredLinks = useMemo(() => {
     const q = searchQuery.trim();
+    const matchGroupIds =
+      groupFilter !== 'all' && groupFilter !== 'ungrouped'
+        ? new Set([groupFilter, ...getGroupDescendantIds(groups, groupFilter)])
+        : null;
     const scored: { link: ProductionShortLink; score: number; index: number }[] = [];
     for (let i = 0; i < links.length; i++) {
       const link = links[i];
@@ -462,7 +550,7 @@ export function LinksPanel({
       if (statusFilter === 'invalid' && link.healthStatus !== 'invalid') continue;
 
       if (groupFilter === 'ungrouped' && link.groupId) continue;
-      if (groupFilter !== 'all' && groupFilter !== 'ungrouped' && link.groupId !== groupFilter) continue;
+      if (matchGroupIds && (!link.groupId || !matchGroupIds.has(link.groupId))) continue;
 
       if (domainFilter !== 'all' && link.domain !== domainFilter) continue;
       const linkPrefix = normalizePrefix(link.prefix);
@@ -479,7 +567,7 @@ export function LinksPanel({
       scored.sort((a, b) => b.score - a.score || a.index - b.index);
     }
     return scored.map((entry) => entry.link);
-  }, [links, searchQuery, statusFilter, groupFilter, domainFilter, prefixFilter, seoFilter, redirectFilter, ownerFilter]);
+  }, [links, groups, searchQuery, statusFilter, groupFilter, domainFilter, prefixFilter, seoFilter, redirectFilter, ownerFilter]);
 
   const hasActiveFilters =
     Boolean(searchQuery.trim()) ||
@@ -572,7 +660,11 @@ export function LinksPanel({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ name: newGroupName.trim(), description: newGroupDesc.trim() }),
+        body: JSON.stringify({
+          name: newGroupName.trim(),
+          description: newGroupDesc.trim(),
+          parentId: newGroupParentId || null,
+        }),
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -581,6 +673,67 @@ export function LinksPanel({
       }
       setNewGroupName('');
       setNewGroupDesc('');
+      setNewGroupParentId('');
+      await onRefresh();
+    } finally {
+      setGroupBusy(false);
+    }
+  }
+
+  function startEditGroup(g: ProductionLinkGroup) {
+    setEditingGroupId(g.id);
+    setEditGroupName(g.name);
+    setEditGroupDesc(g.description || '');
+    setEditGroupParentId(g.parentId || '');
+    setGroupError('');
+  }
+
+  async function handleSaveGroupEdit(groupIdToSave: string) {
+    if (!editGroupName.trim() || groupBusy) {
+      if (!editGroupName.trim()) setGroupError('分组名称不能为空。');
+      return;
+    }
+    setGroupBusy(true);
+    setGroupError('');
+    try {
+      const res = await fetch(`/api/groups/${groupIdToSave}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          name: editGroupName.trim(),
+          description: editGroupDesc.trim(),
+          parentId: editGroupParentId || null,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setGroupError(body.error || '修改分组失败');
+        return;
+      }
+      setEditingGroupId(null);
+      await onRefresh();
+    } finally {
+      setGroupBusy(false);
+    }
+  }
+
+  async function handleMoveGroup(g: ProductionLinkGroup, newParentId: string | null) {
+    if (groupBusy) return;
+    setGroupBusy(true);
+    setGroupError('');
+    try {
+      const res = await fetch(`/api/groups/${g.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ parentId: newParentId }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setGroupError(body.error || '移动分组失败');
+        return;
+      }
       await onRefresh();
     } finally {
       setGroupBusy(false);
@@ -909,9 +1062,9 @@ export function LinksPanel({
             className="md:col-span-2 px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
           >
             <option value="">未分组</option>
-            {groups.map((g) => (
+            {flattenedGroups.map((g) => (
               <option key={g.id} value={g.id}>
-                {g.name}
+                {g.indentedLabel}
               </option>
             ))}
           </select>
@@ -1123,9 +1276,9 @@ export function LinksPanel({
           >
             <option value="all">全部分组</option>
             <option value="ungrouped">未分组</option>
-            {groups.map((g) => (
+            {flattenedGroups.map((g) => (
               <option key={g.id} value={g.id}>
-                {g.name}
+                {g.indentedLabel}
               </option>
             ))}
           </select>
@@ -1246,9 +1399,9 @@ export function LinksPanel({
               className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
             >
               <option value="">设为未分组</option>
-              {groups.map((g) => (
+              {flattenedGroups.map((g) => (
                 <option key={g.id} value={g.id}>
-                  {g.name}
+                  {g.indentedLabel}
                 </option>
               ))}
             </select>
@@ -1473,7 +1626,9 @@ export function LinksPanel({
                   </td>
                   <td className="py-3 px-3 align-top whitespace-nowrap">
                     <span className="text-slate-700 dark:text-slate-300 font-medium">
-                      {l.groupName ? renderHighlightedText(l.groupName, searchQuery) : <span className="text-slate-400 font-normal">未分组</span>}
+                      {l.groupId || l.groupName
+                        ? renderHighlightedText(getGroupPathName(groups, l.groupId) || l.groupName, searchQuery)
+                        : <span className="text-slate-400 font-normal">未分组</span>}
                     </span>
                   </td>
                   <td className="py-3 px-3 align-top whitespace-nowrap text-[11px] text-slate-500">
@@ -1589,73 +1744,217 @@ export function LinksPanel({
         </table>
       </section>
 
-      {/* Manage Groups Modal */}
+      {/* Manage Groups Modal (Multi-level, editable, movable) */}
       {showGroupModal && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
-          <div className="w-full max-w-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-              <div className="font-semibold text-sm flex items-center gap-2">
-                <FolderPlus className="w-4 h-4 text-blue-600" />
-                管理短链分组
+          <div className="w-full max-w-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <FolderPlus className="w-4 h-4 text-blue-600" />
+                  管理短链分组
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  支持多级分组、修改名称备注以及跨层级移动分组（筛选父分组时自动包含子分组短链）。
+                </p>
               </div>
-              <button type="button" onClick={() => setShowGroupModal(false)} className="text-slate-400 hover:text-slate-700">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowGroupModal(false);
+                  setEditingGroupId(null);
+                }}
+                aria-label="关闭分组管理弹窗"
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 space-y-4">
-              <form onSubmit={handleCreateGroup} className="space-y-2.5">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <input
-                    required
-                    value={newGroupName}
-                    onChange={(e) => setNewGroupName(e.target.value)}
-                    placeholder="输入新分组名称..."
-                    className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
-                  />
-                  <input
-                    value={newGroupDesc}
-                    onChange={(e) => setNewGroupDesc(e.target.value)}
-                    placeholder="分组说明（可选）"
-                    className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
-                  />
-                </div>
-                {groupError && <p className="text-red-600">{groupError}</p>}
+
+            <form
+              onSubmit={handleCreateGroup}
+              className="space-y-2.5 text-xs p-3.5 rounded-lg bg-slate-50/70 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-800"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                <input
+                  required
+                  value={newGroupName}
+                  onChange={(e) => setNewGroupName(e.target.value)}
+                  placeholder="输入新分组名称..."
+                  className="sm:col-span-5 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+                <select
+                  aria-label="上级分组"
+                  value={newGroupParentId}
+                  onChange={(e) => setNewGroupParentId(e.target.value)}
+                  className="sm:col-span-4 px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                >
+                  <option value="">顶级分组（无上级）</option>
+                  {flattenedGroups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.indentedLabel}
+                    </option>
+                  ))}
+                </select>
                 <button
                   type="submit"
                   disabled={groupBusy}
-                  className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium"
+                  className="sm:col-span-3 px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium whitespace-nowrap shrink-0"
                 >
                   新建分组
                 </button>
-              </form>
-
-              <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg max-h-64 overflow-y-auto">
-                {groups.map((g) => {
-                  const cnt = links.filter((l) => l.groupId === g.id).length;
-                  return (
-                    <div key={g.id} className="px-3.5 py-2.5 flex items-center justify-between gap-2">
-                      <div>
-                        <div className="font-semibold text-slate-900 dark:text-slate-100">
-                          {g.name} <span className="font-mono text-slate-400 font-normal">({cnt} 条)</span>
-                        </div>
-                        {g.description && <div className="text-[11px] text-slate-500">{g.description}</div>}
-                      </div>
-                      {isAdmin && (
-                        <button
-                          type="button"
-                          disabled={groupBusy}
-                          onClick={() => handleDeleteGroup(g.id)}
-                          className="p-1.5 text-slate-400 hover:text-red-600"
-                          title="删除分组（该组短链将变为未分组）"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-                {groups.length === 0 && <div className="p-4 text-center text-slate-400">暂无分组</div>}
               </div>
+              <input
+                value={newGroupDesc}
+                onChange={(e) => setNewGroupDesc(e.target.value)}
+                placeholder="分组备注（可选）"
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+              />
+              {groupError && <p className="text-red-600 dark:text-red-400">{groupError}</p>}
+            </form>
+
+            <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-80 overflow-y-auto">
+              {flattenedGroups.map((g) => {
+                const descendantIds = getGroupDescendantIds(groups, g.id);
+                const invalidParents = new Set([g.id, ...descendantIds]);
+                const directCount = links.filter((l) => l.groupId === g.id).length;
+                const totalCount = links.filter(
+                  (l) => l.groupId === g.id || (l.groupId && descendantIds.includes(l.groupId))
+                ).length;
+                const isEditingGroup = editingGroupId === g.id;
+                const indentCls =
+                  g.depth === 0 ? 'pl-0' : g.depth === 1 ? 'pl-4' : g.depth === 2 ? 'pl-8' : 'pl-12';
+                return (
+                  <div
+                    key={g.id}
+                    className={`py-2.5 text-xs ${isEditingGroup ? 'bg-blue-50/40 dark:bg-blue-950/20 px-2 rounded-lg' : ''}`}
+                  >
+                    {isEditingGroup ? (
+                      <div className="space-y-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <input
+                            value={editGroupName}
+                            onChange={(e) => setEditGroupName(e.target.value)}
+                            placeholder="分组名称"
+                            className="px-2.5 py-1.5 rounded-md border border-blue-400 dark:border-blue-600 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                          />
+                          <select
+                            aria-label="移动至上级分组"
+                            value={editGroupParentId}
+                            onChange={(e) => setEditGroupParentId(e.target.value)}
+                            className="px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                          >
+                            <option value="">移动至：顶级分组</option>
+                            {flattenedGroups
+                              .filter((cand) => !invalidParents.has(cand.id))
+                              .map((cand) => (
+                                <option key={cand.id} value={cand.id}>
+                                  {cand.indentedLabel}
+                                </option>
+                              ))}
+                          </select>
+                        </div>
+                        <input
+                          value={editGroupDesc}
+                          onChange={(e) => setEditGroupDesc(e.target.value)}
+                          placeholder="分组备注（可选）"
+                          className="w-full px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                        />
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setEditingGroupId(null)}
+                            className="px-2.5 py-1 rounded-md border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300"
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            disabled={groupBusy}
+                            onClick={() => handleSaveGroupEdit(g.id)}
+                            className="px-3 py-1 rounded-md bg-blue-600 hover:bg-blue-700 text-white font-medium"
+                          >
+                            保存修改
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2">
+                        <div className={`min-w-0 flex items-start gap-1.5 ${indentCls}`}>
+                          {g.depth > 0 && (
+                            <span aria-hidden="true" className="text-slate-300 dark:text-slate-600 font-mono shrink-0">
+                              └─
+                            </span>
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                              {g.name}{' '}
+                              <span className="font-mono text-slate-400 dark:text-slate-500 font-normal">
+                                ({directCount}
+                                {totalCount > directCount ? ` · 含子级 ${totalCount}` : ''})
+                              </span>
+                            </div>
+                            {g.description && (
+                              <div className="text-slate-500 dark:text-slate-400 truncate">{g.description}</div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            disabled={groupBusy}
+                            onClick={() => {
+                              setNewGroupParentId(g.id);
+                              setGroupError('');
+                            }}
+                            title="在此分组下新建子分组"
+                            className="px-1.5 py-1 rounded-md text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                          >
+                            +子组
+                          </button>
+                          {g.parentId && (
+                            <button
+                              type="button"
+                              disabled={groupBusy}
+                              onClick={() => handleMoveGroup(g, null)}
+                              title="移至顶级分组"
+                              className="px-1.5 py-1 rounded-md text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                            >
+                              升至顶级
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={groupBusy}
+                            onClick={() => startEditGroup(g)}
+                            aria-label={`编辑分组 ${g.name}`}
+                            title="修改名称、备注或移动上级分组"
+                            className="p-1.5 rounded-md text-slate-400 hover:text-blue-600 dark:hover:text-blue-400"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              disabled={groupBusy}
+                              onClick={() => handleDeleteGroup(g.id)}
+                              aria-label={`删除分组 ${g.name}`}
+                              title="删除分组（子分组将自动上移）"
+                              className="p-1.5 rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              {flattenedGroups.length === 0 && (
+                <div className="py-6 text-center text-xs text-slate-400">暂无分组，请在上方新建。</div>
+              )}
             </div>
           </div>
         </div>
@@ -1733,9 +2032,9 @@ export function LinksPanel({
                     className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                   >
                     <option value="">未分组</option>
-                    {groups.map((g) => (
+                    {flattenedGroups.map((g) => (
                       <option key={g.id} value={g.id}>
-                        {g.name}
+                        {g.indentedLabel}
                       </option>
                     ))}
                   </select>
